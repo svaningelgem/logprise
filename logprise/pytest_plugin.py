@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, cast
 
+import apprise
 import pytest
 
 from logprise import appriser
@@ -88,6 +89,16 @@ def _hand_to_root_handlers(message: loguru.Message) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     protect(_hand_to_root_handlers, level=0)
 
+    # The configured services are real ones, so no test run may reach them. After it they are needed again: a program
+    # can call pytest.main() and carry on.
+    services, appriser.apprise_obj = appriser.apprise_obj, apprise.Apprise(asset=appriser.apprise_obj.asset)
+
+    def give_back_services() -> None:
+        appriser.clear()
+        appriser.apprise_obj = services
+
+    config.add_cleanup(give_back_services)
+
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     unprotect(_hand_to_root_handlers)
@@ -98,18 +109,14 @@ def _clear_appriser_buffer() -> Generator[None, None, None]:
     """Hand every test an empty appriser buffer, and release it on teardown.
 
     Errors emitted during a test (``logger.error(...)`` etc.) accumulate in
-    ``appriser.buffer``. Without this fixture, ``atexit`` would later fire
-    :meth:`Appriser.cleanup`, which flushes that buffer to whatever real apprise
-    services the developer has configured -- so a green test run still pages /
-    mails them with every intentionally-exercised error path.
+    ``appriser.buffer``. A test that adds a service of its own must not find
+    those of an earlier test in there.
 
     Mirroring the ``caplog`` fixture's "set up, yield, release in ``finally``"
     shape, autouse so every test (caplog or not) owns the buffer for its
     duration: cleared on the way in so the test starts clean (the first test
     would otherwise inherit whatever buffered during collection / plugin load),
-    cleared again on teardown so atexit's :meth:`Appriser.cleanup` sees nothing
-    to flush. What happens before pytest starts or after pytest returns is the
-    user's domain; inside the session, we leave no buffered records behind.
+    and cleared again on teardown.
     """
     appriser.buffer.clear()
     try:
