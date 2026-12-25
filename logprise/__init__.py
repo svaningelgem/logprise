@@ -21,7 +21,7 @@ import apprise.cli
 import loguru
 import loguru._logger
 from apprise import NotifyType
-from apprise.common import ConfigFormat, NotifyFormat
+from apprise.common import ConfigFormat, NotifyFormat, OverflowMode
 from apprise.config.memory import ConfigMemory
 from loguru import logger
 
@@ -53,6 +53,9 @@ _UNSET: Final = _UnsetType()
 # Attribute names used as markers on objects we do not own (loggers, the patched _log).
 _INTERCEPTED_FLAG: Final = "_has_been_handled_by_interceptor"
 _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
+
+# An alert that a service refuses for its length is sent in parts, and keeps about this many times the limit.
+_MAX_PARTS: Final = 5
 
 # A section in a later file replaces the same section of an earlier one.
 _CONFIG_PATHS: Final = ("/etc/logprise.conf", "~/.logprise.conf")
@@ -606,30 +609,14 @@ class Appriser:
         # Format the buffered logs into a single message
         message = "".join(batch).replace("\r", "")
 
-        # Default path: deliver the logs as a preformatted HTML block. apprise's TEXT->HTML
-        # conversion escapes every space to &nbsp; (apprise.URLBase.escape_html), which mangles
-        # copy-pasted shell commands and indented tracebacks in the HTML alternative most mail
-        # clients display. A <pre> block preserves whitespace verbatim and stops Markdown from
-        # interpreting traceback tokens (e.g. __init__, *args). An explicit body_format opts out.
-        body, resolved_format = message, body_format
-        if resolved_format is None:
-            body, resolved_format = f"<pre>{html.escape(message)}</pre>", NotifyFormat.HTML
-
         # Deliver to each target separately. Apprise.notify() collapses every target into a single
         # bool, so one unreachable target would keep the buffer forever and re-send the whole backlog
         # to the healthy targets on every flush (#167). The batch is done as soon as any target took
         # it; a batch nobody could deliver goes back for the next attempt.
         delivered = False
-        for server in self._services:
+        for service in self._services:
             try:
-                delivered = (
-                    bool(
-                        apprise.Apprise(services=server).notify(
-                            title=title, notify_type=notify_type, body=body, body_format=resolved_format
-                        )
-                    )
-                    or delivered
-                )
+                delivered = self._deliver(service, message, title, notify_type, body_format) or delivered
             except BaseException as e:
                 logger.warning(f"Failed to send notification: {e}")
         if not delivered:
@@ -637,6 +624,50 @@ class Appriser:
                 f"No notification target took the {len(batch)} buffered log record(s); keeping them for the next flush"
             )
             self.buffer[:0] = batch  # ahead of whatever accumulated meanwhile
+
+    @staticmethod
+    def _deliver(
+        service: NotifyBase,
+        message: str,
+        title: str,
+        notify_type: str | NotifyType,
+        body_format: str | NotifyFormat | None,
+    ) -> bool:
+        """Send one message to one service, in parts if the service refuses it for its length."""
+
+        def notify(text: str) -> bool:
+            # Default path: deliver the logs as a preformatted HTML block. apprise's TEXT->HTML
+            # conversion escapes every space to &nbsp; (apprise.URLBase.escape_html), which mangles
+            # copy-pasted shell commands and indented tracebacks in the HTML alternative most mail
+            # clients display. A <pre> block preserves whitespace verbatim and stops Markdown from
+            # interpreting traceback tokens (e.g. __init__, *args). An explicit body_format opts out.
+            body, resolved_format = text, body_format
+            if resolved_format is None:
+                body, resolved_format = f"<pre>{html.escape(text)}</pre>", NotifyFormat.HTML
+            return bool(
+                apprise.Apprise(services=service).notify(
+                    title=title, notify_type=notify_type, body=body, body_format=resolved_format
+                )
+            )
+
+        if notify(message):
+            return True
+
+        # Whole first: some services take far more than the limit apprise has for them.
+        limit = service.body_maxlen
+        too_long = 0 < limit < len(f"{title}\r\n{message}")
+        if not too_long or service.overflow_mode != OverflowMode.UPSTREAM:
+            return False
+
+        # Not in as many parts as it takes: every SMS costs money, and some services pause between two messages.
+        half = _MAX_PARTS * limit // 2
+        if len(message) > 2 * half:
+            message = f"{message[:half]}\n[...]\n{message[-half:]}"
+        service.overflow_mode = OverflowMode.SPLIT
+        try:
+            return notify(message)
+        finally:
+            service.overflow_mode = OverflowMode.UPSTREAM
 
 
 appriser = Appriser()
