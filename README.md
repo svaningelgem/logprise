@@ -31,9 +31,10 @@ pip install logprise
 
 ## Quick Start
 
-**Step 1:** Configure notification service (create `~/.apprise` file):
+**Step 1:** Configure notification service (create `~/.logprise.conf` file):
 
-```text
+```ini
+[apprise]
 mailto://user:pass@gmail.com
 ```
 
@@ -43,18 +44,23 @@ mailto://user:pass@gmail.com
 from logprise import logger
 
 logger.info("Script started")
-logger.error("This triggers a notification")  # Sent after a minute, or when the program exits
+
+# The first error is sent after a minute, later ones every hour, and the rest when the program exits
+logger.error("This triggers a notification")
 ```
 
 That's it. Errors automatically trigger notifications. No configuration needed beyond setting up your notification service.
+
+Already using apprise? Its own config files, such as `~/.apprise`, [keep working too](#notification-services).
 
 ## Configuration
 
 ### Notification Services
 
-Apprise supports 100+ services. Configure them in `~/.apprise` (or other [standard locations](https://github.com/caronc/apprise/blob/master/apprise/cli.py)):
+Apprise supports 100+ services. List them under `[apprise]` in `~/.logprise.conf`, the [config file](#configuration-file):
 
-```text
+```ini
+[apprise]
 # Email
 mailto://user:pass@gmail.com
 
@@ -72,7 +78,7 @@ See [Apprise's service list](https://github.com/caronc/apprise/wiki) for all opt
 
 Some services limit the length of a message: Discord to 2,000 characters, Telegram to 4,096. An alert that is refused for its length is sent again in a few parts, and a huge one loses its middle. To decide that yourself, add `?overflow=split` or `?overflow=truncate` to the URL of the service.
 
-To keep them together with your other logprise settings, use the [logprise config file](#configuration-file) instead.
+Apprise's own config files keep working too: `~/.apprise` and its other [standard locations](https://github.com/caronc/apprise/blob/master/apprise/cli.py). Their services are used on top of those in your logprise config.
 
 You can also add services programmatically:
 
@@ -132,7 +138,7 @@ Logprise doesn't do this for you, because Python only gets to run that function 
 
 ### Configuration File
 
-Services and one-off scripts to ignore can share one file, `/etc/logprise.conf` or `~/.logprise.conf`:
+Besides your services, `~/.logprise.conf` can list one-off scripts to ignore. Use `/etc/logprise.conf` to set either for every user of the machine:
 
 ```ini
 [apprise]
