@@ -1,0 +1,172 @@
+"""Alerts from processes that a program starts with ``multiprocessing`` or ``os.fork``."""
+
+import multiprocessing
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+from conftest import make_appriser
+from pytest_mock import MockerFixture
+
+from logprise import logger
+
+
+needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+
+SCRIPT = """\
+import multiprocessing
+import os
+import sys
+import time
+
+import apprise.cli
+from apprise.decorators import notify
+
+apprise.cli.DEFAULT_CONFIG_PATHS = ()  # ignore any real config on this machine
+
+from logprise import appriser, logger
+
+
+@notify(on="printer")
+def printer(body, *args, **kwargs):
+    # one write: several processes share this output
+    sys.stdout.write("".join(f"{line.split(' - ')[-1]}\\n" for line in body.splitlines() if "ERROR" in line))
+    sys.stdout.flush()
+
+
+appriser.add("printer://")
+"""
+
+
+def crash() -> None:
+    raise RuntimeError("no luck")
+
+
+def received(tmp_path: Path, code: str) -> list[str]:
+    """The errors in the alerts of a program, and of every process it starts."""
+    script = tmp_path / "job.py"
+    script.write_text(SCRIPT + textwrap.dedent(code))
+    result = subprocess.run([sys.executable, script], capture_output=True, text=True, check=True, timeout=60)
+    return sorted(result.stdout.splitlines())
+
+
+@pytest.mark.parametrize("method", [pytest.param("fork", marks=needs_fork), "spawn"])
+def test_every_process_alerts_about_its_own_errors_only(tmp_path: Path, method: str) -> None:
+    """What ends a worker is an error too, but multiprocessing does not pass it to sys.excepthook."""
+    code = f"""
+        class Worker(multiprocessing.get_context("{method}").Process):
+            def run(self):
+                raise RuntimeError("no luck in a class")
+
+
+        def crash():
+            raise RuntimeError("no luck in a function")
+
+
+        def leave():
+            sys.exit(0)
+
+
+        if __name__ == "__main__":
+            logger.error("the program itself")
+            Process = multiprocessing.get_context("{method}").Process
+            workers = [Worker(name="A"), Process(target=crash, name="B"), Process(target=leave)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+            assert [worker.exitcode for worker in workers] == [1, 1, 0]
+        """
+
+    assert received(tmp_path, code) == [
+        "Uncaught exception in process A: RuntimeError: no luck in a class",
+        "Uncaught exception in process B: RuntimeError: no luck in a function",
+        "the program itself",
+    ]
+
+
+@needs_fork
+def test_a_forked_process_flushes_on_the_interval(tmp_path: Path) -> None:
+    """Threads do not survive a fork."""
+    code = """
+        appriser.flush_interval = 0.2
+        if not os.fork():
+            logger.error("in the fork")
+            time.sleep(1)
+            os._exit(0)  # without the flush at exit
+        os.wait()
+        """
+
+    assert received(tmp_path, code) == ["in the fork"]
+
+
+def test_a_forked_process_only_restarts_a_flush_that_was_running() -> None:
+    appriser = make_appriser()
+    parents_thread, parents_stop_event = appriser._flush_thread, appriser._stop_event
+
+    appriser._restart_periodic_flush()
+    parents_stop_event.set()  # a real fork leaves this thread behind
+    own_thread = appriser._flush_thread
+    assert own_thread is not parents_thread
+    assert own_thread.is_alive()
+
+    appriser.stop_periodic_flush()
+    appriser._restart_periodic_flush()
+    assert appriser._flush_thread is own_thread
+    assert not own_thread.is_alive()
+
+
+@pytest.fixture
+def worker(mocker: MockerFixture) -> multiprocessing.Process:
+    """A worker that would run in this very process."""
+    mocker.patch("multiprocessing.process.BaseProcess._bootstrap", lambda self: self.run())
+    process = multiprocessing.Process(target=crash, name="A")
+    mocker.patch("multiprocessing.process.current_process", autospec=True, return_value=process)
+    return process
+
+
+@pytest.fixture
+def messages() -> list[str]:
+    collected: list[str] = []
+    logger.add(lambda message: collected.append(message.record["message"]))
+    return collected
+
+
+def test_the_crash_of_a_worker_is_logged_once(worker: multiprocessing.Process, messages: list[str]) -> None:
+    """However many Apprisers there are."""
+    make_appriser()
+    make_appriser()
+
+    with pytest.raises(RuntimeError):
+        worker._bootstrap()
+
+    assert messages == ["Uncaught exception in process A: RuntimeError: no luck"]
+
+
+def test_a_pool_reports_the_errors_of_its_workers_itself(
+    worker: multiprocessing.Process, messages: list[str], mocker: MockerFixture
+) -> None:
+    """It replaces a worker that dies, so one that cannot start would alert without end."""
+    mocker.patch.object(crash, "__module__", "multiprocessing.pool")
+    make_appriser()
+
+    with pytest.raises(RuntimeError):
+        worker._bootstrap()
+
+    assert messages == []
+
+
+def test_a_worker_keeps_what_was_logged_while_it_was_starting(mocker: MockerFixture) -> None:
+    """Only what it inherited is its parent's."""
+    appriser = make_appriser()
+    logger.error("import failed")
+
+    appriser._drop_inherited_logs()
+    assert len(appriser.buffer) == 1
+
+    mocker.patch("os.getpid", autospec=True, return_value=0)
+    appriser._drop_inherited_logs()
+    assert not appriser.buffer
