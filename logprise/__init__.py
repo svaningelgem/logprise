@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures.thread  # noqa: F401  # registers the pool's shutdown hook before ours, so ours runs first
+import contextlib
 import functools
 import html
 import inspect
 import logging
+import multiprocessing.process
+import multiprocessing.util
 import os
 import re
 import sys
@@ -209,6 +212,7 @@ class Appriser:
         body_format: str | NotifyFormat | None = NotifyFormat.TEXT,
     ) -> None:
         self._installed: bool = False
+        self._pid: int = os.getpid()
         self._flush_thread: threading.Thread | None = None
         self._stop_event: threading.Event = threading.Event()
 
@@ -249,7 +253,9 @@ class Appriser:
         self._setup_interception_handler()
         self._setup_sys_exception_hook()
         self._setup_threading_exception_hook()
+        self._setup_process_exception_hook()
         self._start_periodic_flush()
+        self._setup_forked_processes()
         self._setup_at_exit_cleanup()
         self._setup_removal_prevention()
 
@@ -369,6 +375,50 @@ class Appriser:
             hook = hook.keywords["original_excepthook"]
 
         threading.excepthook = partial(self._handle_uncaught_threading_exception, original_excepthook=hook)
+
+    def _setup_process_exception_hook(self) -> None:
+        """Set up a hook to capture what ends a ``multiprocessing`` worker, which never gets to sys.excepthook."""
+        original_method: Callable[..., int] = multiprocessing.process.BaseProcess._bootstrap  # type: ignore[attr-defined]
+
+        # Check if already intercepted by our method
+        if hasattr(original_method, _INTERCEPT_MARK):
+            return
+
+        @functools.wraps(original_method)
+        def new_bootstrap(self: multiprocessing.process.BaseProcess, *args: object, **kwargs: object) -> int:
+            # This runs in the worker. A Pool passes on the errors of its tasks, and replaces a worker that dies: one
+            # with a broken initializer would alert without end.
+            if getattr(getattr(self, "_target", None), "__module__", None) != "multiprocessing.pool":
+                self.run = partial(Appriser._run_worker, self.run)  # type: ignore[method-assign]
+            return original_method(self, *args, **kwargs)
+
+        setattr(new_bootstrap, _INTERCEPT_MARK, True)
+        multiprocessing.process.BaseProcess._bootstrap = new_bootstrap  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _run_worker(run: Callable[[], object]) -> None:
+        """Log the exception that ends a worker process. The flush at exit sends it."""
+        try:
+            run()
+        except Exception as e:
+            name = multiprocessing.process.current_process().name
+            logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {e}")
+            raise
+
+    def _setup_forked_processes(self) -> None:
+        multiprocessing.util.register_after_fork(self, Appriser._drop_inherited_logs)
+        with contextlib.suppress(AttributeError):  # Windows cannot fork
+            os.register_at_fork(after_in_child=self._restart_periodic_flush)
+
+    def _drop_inherited_logs(self) -> None:
+        """Called in a forked worker, whose parent sends these logs itself."""
+        if os.getpid() != self._pid:  # else it is the worker that logged them, while it was starting
+            self.clear()
+
+    def _restart_periodic_flush(self) -> None:
+        """Called in every forked process: threads do not survive a fork."""
+        if not self._stop_event.is_set():
+            self._start_periodic_flush()
 
     _STDLIB_BACKPORTS: ClassVar[frozenset[str]] = frozenset(
         {
