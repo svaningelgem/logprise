@@ -681,6 +681,10 @@ class Appriser:
             unique.setdefault(service.url() if is_apprises_own else id(service), service)  # type: ignore[no-untyped-call]
         return list(unique.values())
 
+    def __reduce__(self) -> str:
+        """For loguru's logger, which can be copied and sent to other processes, and holds on to this object."""
+        return "appriser"
+
     def clear(self) -> None:
         """Discard any buffered logs that have not been sent yet."""
         self.buffer.clear()

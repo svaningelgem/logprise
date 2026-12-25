@@ -88,6 +88,27 @@ def test_every_process_alerts_about_its_own_errors_only(tmp_path: Path, method: 
     ]
 
 
+def test_a_spawned_process_can_get_the_logger(tmp_path: Path) -> None:
+    """loguru wants that, so that both processes can write to one file."""
+    code = """
+        def work(log):
+            log.error("through the logger it got")
+            logger.error("through its own")
+
+
+        if __name__ == "__main__":
+            multiprocessing.set_start_method("spawn")
+            logger.remove()
+            logger.add("both.log", enqueue=True)
+            worker = multiprocessing.Process(target=work, args=(logger,))
+            worker.start()
+            worker.join()
+            assert worker.exitcode == 0
+        """
+
+    assert received(tmp_path, code) == ["through its own", "through the logger it got"]
+
+
 @needs_fork
 def test_a_forked_process_flushes_on_the_interval(tmp_path: Path) -> None:
     """Threads do not survive a fork."""
