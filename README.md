@@ -240,6 +240,8 @@ def test_payment_failure_is_logged(caplog):
 
 This works for logs from `logprise.logger`, from the standard `logging` module, and from third-party libraries - anything logprise intercepts. The `caplog.at_level()` context manager and level filtering behave exactly as they do with standard logging.
 
+While tests run, the services you configured are set aside, so a test run never sends them an alert. Services that a test adds itself do work.
+
 ## Contributing
 
 ```bash
