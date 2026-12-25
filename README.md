@@ -70,6 +70,8 @@ tgram://bot_token/chat_id
 
 See [Apprise's service list](https://github.com/caronc/apprise/wiki) for all options.
 
+To keep them together with your other logprise settings, use the [logprise config file](#configuration-file) instead.
+
 You can also add services programmatically:
 
 ```python
@@ -112,19 +114,26 @@ appriser.clear()
 
 Notifications automatically flush when your program exits.
 
-### Ignoring One-Off Scripts
+### Configuration File
 
-Keep throwaway scripts from notifying anyone by listing them in `/etc/logprise.conf`, or in `~/.logprise.conf`, which takes precedence:
+Services and one-off scripts to ignore can share one file, `/etc/logprise.conf` or `~/.logprise.conf`:
 
 ```ini
+[apprise]
+mailto://user:pass@gmail.com
+slack://tokenA/tokenB/tokenC/#channel
+
 [ignore]
-script =
-    <stdin>
-    -c
-    /tmp/
+<stdin>
+-c
+/tmp/
 ```
 
-Each line is `<stdin>` (code piped into Python, such as a shell heredoc), `-c` (`python -c "..."`), or the path of a script or a folder of scripts. It is compared literally with the script Python was started with, never with arguments, piped data or log messages: `python job.py < data.csv` still notifies.
+Both sections are optional. When both files have the same section, the one in `~/.logprise.conf` is used. The file holds credentials, so only let the users who run your scripts read it.
+
+**`[apprise]`** lists services, one URL per line, as in an apprise [text config](https://github.com/caronc/apprise/wiki/config_text). They are used on top of apprise's own config files, so a service that is in both notifies twice.
+
+**`[ignore]`** lists scripts whose errors should not notify anyone. Each line is `<stdin>` (code piped into Python, such as a shell heredoc), `-c` (`python -c "..."`), or the path of a script or a folder of scripts. It is compared literally with the script Python was started with, never with arguments, piped data or log messages: `python job.py < data.csv` still notifies.
 
 An ignored script logs to the console as usual. A scheduled job that pipes its code into Python looks exactly like a one-off, so give it a file of its own if you want to hear from it.
 

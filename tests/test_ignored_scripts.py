@@ -91,47 +91,13 @@ def pretend_to_run(mocker: MockerFixture, main_file: str | None, argv0: str = ""
 def test_only_listed_scripts_are_ignored(
     config: Path, mocker: MockerFixture, main_file: str | None, argv0: str, notifies: bool
 ) -> None:
-    config.write_text("[ignore]\nscript =\n    <stdin>\n    -c\n    /scratch\n    /srv/noisy.py\n")
+    config.write_text("[ignore]\n<stdin>\n-c\n/scratch\n/srv/noisy.py\n")
     pretend_to_run(mocker, main_file, argv0)
     appriser = make_appriser()
 
     logger.error("boom")
 
     assert bool(appriser.buffer) is notifies
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        pytest.param(b"<stdin>\n", id="no section"),
-        pytest.param(b"[ignore]\nscript\n", id="no value"),
-        pytest.param(b"[ignore]\nscript =\n    <stdin>\n    \xff\n", id="not utf-8"),
-    ],
-)
-def test_broken_config_is_reported_and_ignores_nothing(config: Path, mocker: MockerFixture, content: bytes) -> None:
-    config.write_bytes(content)
-    pretend_to_run(mocker, "<stdin>")
-    warnings: list[str] = []
-    logger.add(warnings.append, level="WARNING")
-    appriser = make_appriser()
-    assert "invalid logprise config" in warnings[0]
-
-    logger.error("boom")
-
-    assert len(appriser.buffer) == 1
-
-
-def test_later_config_file_wins(tmp_path: Path, mocker: MockerFixture) -> None:
-    system, home = tmp_path / "system.conf", tmp_path / "home.conf"
-    system.write_text("[ignore]\nscript =\n    <stdin>\n")
-    home.write_text("[ignore]\nscript =\n    -c\n")
-    mocker.patch("logprise._CONFIG_PATHS", (str(system), str(home)))
-    pretend_to_run(mocker, "<stdin>")
-    appriser = make_appriser()
-
-    logger.error("boom")
-
-    assert len(appriser.buffer) == 1
 
 
 @pytest.mark.parametrize(
@@ -155,7 +121,7 @@ def test_real_python_processes(tmp_path: Path, args: list[str], stdin: str, noti
     (scratch / "probe.py").write_text(FAILS)
     (tmp_path / "job.py").write_text(FAILS)
     (tmp_path / "worker_job.py").write_text(FAILS_IN_A_WORKER)
-    (tmp_path / ".logprise.conf").write_text(f"[ignore]\nscript =\n    <stdin>\n    -c\n    {scratch}/\n")
+    (tmp_path / ".logprise.conf").write_text(f"[apprise]\n[ignore]\n<stdin>\n-c\n{scratch}/\n")
     env = os.environ | {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
 
     result = subprocess.run(

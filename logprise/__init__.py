@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures.thread  # noqa: F401  # registers the pool's shutdown hook before ours, so ours runs first
-import configparser
 import functools
 import html
 import inspect
 import logging
 import os
+import re
 import sys
 import sysconfig
 import threading
@@ -21,7 +21,8 @@ import apprise.cli
 import loguru
 import loguru._logger
 from apprise import NotifyType
-from apprise.common import NotifyFormat
+from apprise.common import ConfigFormat, NotifyFormat
+from apprise.config.memory import ConfigMemory
 from loguru import logger
 
 from logprise._sinks import patch_logger_remove, protect
@@ -53,8 +54,27 @@ _UNSET: Final = _UnsetType()
 _INTERCEPTED_FLAG: Final = "_has_been_handled_by_interceptor"
 _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
 
-# Later files win, key by key.
+# A section in a later file replaces the same section of an earlier one.
 _CONFIG_PATHS: Final = ("/etc/logprise.conf", "~/.logprise.conf")
+
+# A service URL, with or without apprise's tags in front: "ops=slack://...".
+_SERVICE: Final = re.compile(r"([a-z0-9,_: \t-]*=)?\s*[a-z0-9]{1,32}://", re.IGNORECASE)
+
+
+def _read_config(path: str) -> dict[str, list[str]]:
+    """Read a logprise config: plain lines under ``[section]`` headers.
+
+    Not configparser: that takes a service URL somebody forgot to indent for a setting, without any error.
+    """
+    sections: dict[str, list[str]] = {}
+    name = "apprise"  # lines above the first header: an apprise text config is valid as it is
+    for line in map(str.strip, Path(path).read_text(encoding="utf-8-sig").splitlines()):
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1].strip().lower()
+            sections.setdefault(name, [])
+        elif line and not line.startswith(("#", ";")):
+            sections.setdefault(name, []).append(line)
+    return sections
 
 
 def _running_script() -> Path:
@@ -210,7 +230,7 @@ class Appriser:
         self._installed = True
 
         self._load_default_config_paths()
-        self._load_ignored_scripts()
+        self._load_logprise_config()
         self._setup_interception_handler()
         self._setup_sys_exception_hook()
         self._setup_threading_exception_hook()
@@ -238,14 +258,28 @@ class Appriser:
                 config.add(str(resolved))
         self.apprise_obj.add(config)
 
-    def _load_ignored_scripts(self) -> None:
-        """Read which scripts never notify. A broken file is reported and ignores nothing."""
-        config = configparser.ConfigParser(interpolation=None)
-        try:
-            config.read(map(os.path.expanduser, _CONFIG_PATHS), encoding="utf-8")
-            self._ignored_scripts = [s for s in config.get("ignore", "script", fallback="").splitlines() if s]
-        except (configparser.Error, UnicodeDecodeError) as e:
-            logger.warning(f"Not filtering notifications, invalid logprise config: {e}")
+    def _load_logprise_config(self) -> None:
+        """Read the services and the ignored scripts. A broken file is reported and skipped."""
+        sections: dict[str, list[str]] = {"apprise": [], "ignore": []}
+        known = set(sections)
+        for path in map(os.path.expanduser, _CONFIG_PATHS):
+            try:
+                sections |= _read_config(path)
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeDecodeError) as e:
+                logger.warning(f"Skipping the logprise config {path}: {e}")
+        if unknown := sections.keys() - known:
+            logger.warning(f"Unknown sections in the logprise config: {', '.join(sorted(unknown))}")
+
+        self._ignored_scripts = sections["ignore"]
+        for number, service in enumerate(sections["apprise"], start=1):
+            if _SERVICE.match(service):
+                # Not add_config(): that logs the line, password included, at DEBUG.
+                self.apprise_obj.add(ConfigMemory(content=service, format=ConfigFormat.TEXT))  # type: ignore[no-untyped-call]
+            else:
+                # apprise would quote the line in an error, and errors go out to the other services.
+                logger.warning(f"Skipping service {number} under [apprise] in the logprise config: not a service URL")
 
     def _setup_interception_handler(self) -> None:
         # The root logger keeps everything the host gave it: its level (the apprise trigger level is a

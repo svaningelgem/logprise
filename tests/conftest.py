@@ -90,12 +90,12 @@ def no_host_apprise_config() -> Generator[None, None, None]:
 
 @pytest.fixture(scope="session", autouse=True)
 def no_host_logprise_config(tmp_path_factory: pytest.TempPathFactory) -> Generator[None, None, None]:
-    """Never apply the developer's own ignore list: it may cover the very folder the tests run scripts from.
+    """Never use the developer's own config: its services are real, and it may ignore the folder the tests run in.
 
     ``~/.logprise.conf`` overrides ``/etc/logprise.conf``, and the scripts the tests spawn inherit this home.
     """
     home = tmp_path_factory.mktemp("home")
-    (home / ".logprise.conf").write_text("[ignore]\nscript =\n")
+    (home / ".logprise.conf").write_text("[apprise]\n[ignore]\n")
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("HOME", str(home))
         mp.setenv("USERPROFILE", str(home))  # what "~" means on Windows
