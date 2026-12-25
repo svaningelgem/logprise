@@ -70,6 +70,8 @@ tgram://bot_token/chat_id
 
 See [Apprise's service list](https://github.com/caronc/apprise/wiki) for all options.
 
+Some services limit the length of a message: Discord to 2,000 characters, Telegram to 4,096. An alert that is refused for its length is sent again in a few parts, and a huge one loses its middle. To decide that yourself, add `?overflow=split` or `?overflow=truncate` to the URL of the service.
+
 To keep them together with your other logprise settings, use the [logprise config file](#configuration-file) instead.
 
 You can also add services programmatically:
