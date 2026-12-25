@@ -28,7 +28,9 @@ protected: dict[Callable[[loguru.Message], None], tuple[int, int | str]] = {}
 
 def protect(sink: Callable[[loguru.Message], None], *, level: int | str = "DEBUG") -> None:
     """Add ``sink`` to loguru and keep it there across ``logger.remove()``."""
-    protected[sink] = (logger.add(sink, catch=False, level=level), level)
+    # Without diagnose, which prints the values of variables in a traceback: this text goes out as an alert,
+    # and they may be passwords.
+    protected[sink] = (logger.add(sink, catch=False, diagnose=False, level=level), level)
 
 
 def unprotect(sink: Callable[[loguru.Message], None]) -> None:
@@ -43,7 +45,7 @@ def _remove_keeping_protected(self: loguru.Logger, handler_id: int | None = None
     _original_remove(self, handler_id)
     for sink, (current_id, level) in protected.items():
         if handler_id is None or handler_id == current_id:
-            protected[sink] = (logger.add(sink, catch=False, level=level), level)
+            protected[sink] = (logger.add(sink, catch=False, diagnose=False, level=level), level)
 
 
 def patch_logger_remove() -> None:
