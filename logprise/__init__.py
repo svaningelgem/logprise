@@ -64,6 +64,10 @@ _HEADER: Final = re.compile(r"\[([^\]:]*)\]?\s*([#;].*)?")
 # A service URL, with or without apprise's tags in front: "ops=slack://...".
 _SERVICE: Final = re.compile(r"([a-z0-9,_: \t-]*=)?\s*[a-z0-9]{1,32}://", re.IGNORECASE)
 
+# apprise calls a service that has a time limit from a thread pool. That pool closes when the main script ends, and
+# a forked process gets a copy without threads, so nothing would arrive any more. Without a limit it calls directly.
+_asset: Final = partial(apprise.AppriseAsset, service_timeout=0)
+
 
 def _read_config(path: str) -> dict[str, list[str]]:
     """Read a logprise config: plain lines under ``[section]`` headers.
@@ -81,12 +85,9 @@ def _read_config(path: str) -> dict[str, list[str]]:
     return sections
 
 
-def _running_script() -> Path:
-    """What this process runs: a path, ``<stdin>`` or ``-c``.
-
-    Not known yet at import: ``python -m pkg.job`` imports pkg before ``__main__`` gets the path of the job.
-    """
-    return Path(os.path.normpath(getattr(sys.modules["__main__"], "__file__", None) or (sys.argv or [""])[0]))
+def _main_file() -> str:
+    """The script this process runs, or ``<stdin>``; empty for ``-c`` and whenever Python does not know it."""
+    return getattr(sys.modules["__main__"], "__file__", None) or ""
 
 
 def _script_names(entry: str) -> set[str]:
@@ -227,9 +228,10 @@ class Appriser:
         self.body_format: str | NotifyFormat | None = body_format
 
         self.recursion_depth: int = recursion_depth
-        self.apprise_obj: apprise.Apprise = apprise.Apprise()
+        self.apprise_obj: apprise.Apprise = apprise.Apprise(asset=_asset())
         self.buffer: list[loguru.Message] = []
         self._ignored_scripts: set[str] = set()
+        self._main_file: str = _main_file()
 
     def install(self) -> None:
         """Arm every process-global side effect of this Appriser.
@@ -258,16 +260,16 @@ class Appriser:
         protect(self.accumulate_log)
 
     def _setup_at_exit_cleanup(self) -> None:
-        # apprise 2 sends through a thread pool, and the pool takes no work once its own shutdown hook
-        # has run, which is before any atexit callback: a flush from atexit fails, and apprise reports
-        # that only at WARNING. threading's shutdown hooks run last-registered first, so this flush
-        # comes before the pool's. The atexit cleanup still restores the hooks and flushes what a
-        # non-daemon thread logs after this point.
+        # A service with a time limit, which one made by the host has, is called from a thread pool. The
+        # pool takes no work once its own shutdown hook has run, which is before any atexit callback: a
+        # flush from atexit fails, and apprise reports that only at WARNING. threading's shutdown hooks
+        # run last-registered first, so this flush comes before the pool's. The atexit cleanup still
+        # restores the hooks and flushes what was logged after this point.
         threading._register_atexit(self.send_notification)  # type: ignore[attr-defined]  # private; concurrent.futures uses it too
         atexit.register(self.cleanup)
 
     def _load_default_config_paths(self) -> None:
-        config = apprise.AppriseConfig()
+        config = apprise.AppriseConfig(asset=_asset())
         for p in apprise.cli.DEFAULT_CONFIG_PATHS:
             if (resolved := Path(p).expanduser().resolve().absolute()).is_file():
                 config.add(str(resolved))
@@ -299,7 +301,8 @@ class Appriser:
         for number, service in enumerate(sections["apprise"], start=1):
             if _SERVICE.match(service):
                 # Not add_config(): that logs the line, password included, at DEBUG.
-                self.apprise_obj.add(ConfigMemory(content=service, format=ConfigFormat.TEXT))  # type: ignore[no-untyped-call]
+                config = ConfigMemory(content=service, format=ConfigFormat.TEXT, asset=self.apprise_obj.asset)  # type: ignore[no-untyped-call]
+                self.apprise_obj.add(config)
             else:
                 # Not left to apprise either: it would quote the line in an error.
                 logger.warning(f"Skipping service {number} under [apprise] in the logprise config: not a service URL")
@@ -558,7 +561,10 @@ class Appriser:
         """Accumulate logs that meet or exceed the notification level, unless this script is ignored."""
         if message.record["level"].no < self.notification_level:
             return
-        script = _running_script()
+        # A worker process gets to know the script after it has imported this module, and Python forgets the script
+        # as soon as it has ended.
+        self._main_file = _main_file() or self._main_file
+        script = Path(os.path.normpath(self._main_file or (sys.argv or [""])[0]))
         if not any(script.is_relative_to(ignored) for ignored in self._ignored_scripts):
             self.buffer.append(message)
 
