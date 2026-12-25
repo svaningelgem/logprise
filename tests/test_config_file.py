@@ -53,7 +53,7 @@ def warnings() -> list[str]:
 
 
 def hosts(appriser: Appriser) -> list[str]:
-    return [service.host for service in appriser.apprise_obj]
+    return [service.host for service in appriser._services]
 
 
 @pytest.mark.parametrize(
@@ -77,22 +77,38 @@ def test_both_sections_are_read(system_config: Path, content: str) -> None:
     assert (hosts(appriser), appriser._ignored_scripts) == (["one", "two"], ["-c"])
 
 
-def test_a_real_process_notifies_a_service_from_the_config_file(tmp_path: Path) -> None:
-    (tmp_path / ".logprise.conf").write_text("[apprise]\nprinter://\n[ignore]\n")
+def test_a_real_process_notifies_the_services_from_the_config_file(tmp_path: Path) -> None:
+    (tmp_path / ".logprise.conf").write_text("[apprise]\nprinter://\nprinter://dev\n[ignore]\n")
     env = os.environ | {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
 
     result = subprocess.run([sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True, check=True)
 
-    assert "NOTIFIED" in result.stdout
+    assert result.stdout.count("NOTIFIED") == 2  # both, although their url() is the same
     assert "boom" in result.stdout
 
 
-def test_services_are_added_to_apprises_own(system_config: Path, tmp_path: Path, mocker: MockerFixture) -> None:
-    (tmp_path / "apprise").write_text("json://own\n")
+def test_a_service_that_is_listed_more_than_once_counts_once(
+    system_config: Path, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    (tmp_path / "apprise").write_text("json://own\njson://both\n")
     mocker.patch("apprise.cli.DEFAULT_CONFIG_PATHS", [str(tmp_path / "apprise")])
-    system_config.write_text("[apprise]\njson://one\n")
+    system_config.write_text("[apprise]\nJSON://both/\njson://one\n")
+    sent = mocker.patch("apprise.plugins.custom_json.NotifyJSON.send", autospec=True, return_value=True)
+    appriser = make_appriser()
+    appriser.add("json://one")
 
-    assert hosts(make_appriser()) == ["own", "one"]
+    logger.error("boom")
+    appriser.send_notification()
+
+    assert [call.args[0].host for call in sent.call_args_list] == ["own", "both", "one"]
+
+
+def test_two_recipients_on_one_account_are_not_duplicates(system_config: Path) -> None:
+    system_config.write_text(
+        "[apprise]\nmailto://me:pw@example.com?to=ann@example.com\nmailto://me:pw@example.com?to=bob@example.com\n"
+    )
+
+    assert len(make_appriser()._services) == 2
 
 
 def test_a_malformed_service_costs_only_that_service(system_config: Path, warnings: list[str]) -> None:

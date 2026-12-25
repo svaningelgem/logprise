@@ -131,7 +131,7 @@ slack://tokenA/tokenB/tokenC/#channel
 
 Both sections are optional. When both files have the same section, the one in `~/.logprise.conf` is used. The file holds credentials, so only let the users who run your scripts read it.
 
-**`[apprise]`** lists services, one URL per line, as in an apprise [text config](https://github.com/caronc/apprise/wiki/config_text). They are used on top of apprise's own config files, so a service that is in both notifies twice.
+**`[apprise]`** lists services, one URL per line, as in an apprise [text config](https://github.com/caronc/apprise/wiki/config_text). They are used on top of apprise's own config files. A service that is listed more than once still gets each alert once.
 
 **`[ignore]`** lists scripts whose errors should not notify anyone. Each line is `<stdin>` (code piped into Python, such as a shell heredoc), `-c` (`python -c "..."`), or the path of a script or a folder of scripts. It is compared literally with the script Python was started with, never with arguments, piped data or log messages: `python job.py < data.csv` still notifies.
 

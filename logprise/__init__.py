@@ -480,6 +480,17 @@ class Appriser:
 
         return self.apprise_obj.add(services=servers, asset=asset, tag=tag)
 
+    @property
+    def _services(self) -> list[NotifyBase]:
+        """Every service once, however often the config files and the code list it."""
+        unique: dict[object, NotifyBase] = {}
+        for service in self.apprise_obj:
+            # Not url_id(): that is the same for two recipients on one account. A custom service may leave its
+            # recipients out of url() as well, so only apprise's own services can be duplicates.
+            is_apprises_own = type(service).__module__.startswith("apprise.plugins.")
+            unique.setdefault(service.url() if is_apprises_own else id(service), service)  # type: ignore[no-untyped-call]
+        return list(unique.values())
+
     def clear(self) -> None:
         """Discard any buffered logs that have not been sent yet."""
         self.buffer.clear()
@@ -586,7 +597,7 @@ class Appriser:
         # to the healthy targets on every flush (#167). The batch is done as soon as any target took
         # it; a batch nobody could deliver goes back for the next attempt.
         delivered = False
-        for server in self.apprise_obj:
+        for server in self._services:
             try:
                 delivered = (
                     bool(
