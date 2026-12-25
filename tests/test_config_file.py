@@ -67,6 +67,8 @@ def hosts(appriser: Appriser) -> list[str]:
         pytest.param("json://one\njson://two\n[ignore]\n-c\n", id="an apprise text config with a section added"),
         pytest.param("[apprise]\njson://one\n[ignore]\n-c\n[apprise]\njson://two\n", id="a section in two parts"),
         pytest.param("\ufeff[ignore]\n-c\n[apprise]\njson://one\njson://two\n", id="saved by a Windows editor"),
+        pytest.param("[ignore]\n-c\n[apprise]  # mine\njson://one\njson://two\n", id="a comment after a header"),
+        pytest.param("[ignore]\n-c\n[apprise\njson://one\njson://two\n", id="a header that is not closed"),
     ],
 )
 def test_both_sections_are_read(system_config: Path, content: str) -> None:
@@ -74,7 +76,7 @@ def test_both_sections_are_read(system_config: Path, content: str) -> None:
 
     appriser = make_appriser()
 
-    assert (hosts(appriser), appriser._ignored_scripts) == (["one", "two"], ["-c"])
+    assert (hosts(appriser), appriser._ignored_scripts) == (["one", "two"], {"-c"})
 
 
 def test_a_real_process_notifies_the_services_from_the_config_file(tmp_path: Path) -> None:
@@ -122,11 +124,11 @@ def test_home_config_replaces_the_system_one_per_section(system_config: Path, ho
     system_config.write_text("[apprise]\njson://system\n[ignore]\n/system\n")
     home_config.write_text("[ignore]\n/home\n")
     appriser = make_appriser()
-    assert (hosts(appriser), appriser._ignored_scripts) == (["system"], ["/home"])
+    assert (hosts(appriser), appriser._ignored_scripts) == (["system"], {"/home"})
 
     home_config.write_text("[apprise]\n")
     appriser = make_appriser()
-    assert (hosts(appriser), appriser._ignored_scripts) == ([], ["/system"])
+    assert (hosts(appriser), appriser._ignored_scripts) == ([], {"/system"})
 
 
 def test_a_broken_config_is_reported_and_skipped(system_config: Path, home_config: Path, warnings: list[str]) -> None:
@@ -141,12 +143,37 @@ def test_a_broken_config_is_reported_and_skipped(system_config: Path, home_confi
     assert str(system_config) in warnings.pop()
 
 
-def test_a_misspelled_section_is_reported(system_config: Path, warnings: list[str]) -> None:
-    system_config.write_text("[aprise]\njson://one\n")
+@pytest.mark.parametrize("path", ["missing.conf", "a_file/logprise.conf"])
+def test_having_no_config_is_nothing_to_warn_about(
+    tmp_path: Path, mocker: MockerFixture, warnings: list[str], path: str
+) -> None:
+    (tmp_path / "a_file").touch()  # a home like /dev/null, as some services have
+    mocker.patch("logprise._CONFIG_PATHS", (str(tmp_path / path),))
 
     make_appriser()
 
-    assert "aprise" in warnings.pop()
+    assert not warnings
+
+
+@pytest.mark.parametrize("line", ["json://me:s3cret@example.com", "scratch/probe.py", "$HOME/scratch/", "/scratch\0"])
+def test_an_ignored_script_that_can_never_match_is_reported(
+    system_config: Path, warnings: list[str], line: str
+) -> None:
+    """Without quoting the line: a service that ended up in the wrong section holds a password."""
+    system_config.write_text(f"[ignore]\n-c\n{line}\n")
+
+    assert make_appriser()._ignored_scripts == {"-c"}
+    assert "script 2" in warnings[0]
+    assert line not in warnings[0]
+
+
+def test_an_unknown_section_is_reported_and_skipped(system_config: Path, warnings: list[str]) -> None:
+    system_config.write_text("[aprise]\njson://one\n[ignore]\n-c\n[old-ignore]\n/scratch\n")
+
+    appriser = make_appriser()
+
+    assert (hosts(appriser), appriser._ignored_scripts) == ([], {"-c"})
+    assert "aprise, old-ignore" in warnings.pop()
 
 
 @pytest.mark.parametrize(
@@ -156,6 +183,7 @@ def test_a_misspelled_section_is_reported(system_config: Path, warnings: list[st
         pytest.param("ops=mailto://me:s3cret@example.com", "example.com", id="tagged"),
         pytest.param("mailto:/me:s3cret@example.com", "service 1", id="mistyped"),
         pytest.param("- mailto://me:s3cret@example.com", "service 1", id="copied from a yaml config"),
+        pytest.param("[mailto://me:s3cret@example.com]", "service 1", id="in brackets, like a section"),
         pytest.param("slak://me:s3cret@example.com", "example.com", id="unknown to apprise"),
     ],
 )

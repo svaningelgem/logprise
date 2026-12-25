@@ -57,6 +57,10 @@ _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
 # A section in a later file replaces the same section of an earlier one.
 _CONFIG_PATHS: Final = ("/etc/logprise.conf", "~/.logprise.conf")
 
+# A section header, perhaps with a comment after it. No valid line starts with "[", so the "]" may be missing.
+# Something with a colon is a URL in brackets: as an unknown section it would be logged, password included.
+_HEADER: Final = re.compile(r"\[([^\]:]*)\]?\s*([#;].*)?")
+
 # A service URL, with or without apprise's tags in front: "ops=slack://...".
 _SERVICE: Final = re.compile(r"([a-z0-9,_: \t-]*=)?\s*[a-z0-9]{1,32}://", re.IGNORECASE)
 
@@ -69,8 +73,8 @@ def _read_config(path: str) -> dict[str, list[str]]:
     sections: dict[str, list[str]] = {}
     name = "apprise"  # lines above the first header: an apprise text config is valid as it is
     for line in map(str.strip, Path(path).read_text(encoding="utf-8-sig").splitlines()):
-        if line.startswith("[") and line.endswith("]"):
-            name = line[1:-1].strip().lower()
+        if header := _HEADER.fullmatch(line):
+            name = header[1].strip().lower()
             sections.setdefault(name, [])
         elif line and not line.startswith(("#", ";")):
             sections.setdefault(name, []).append(line)
@@ -83,6 +87,17 @@ def _running_script() -> Path:
     Not known yet at import: ``python -m pkg.job`` imports pkg before ``__main__`` gets the path of the job.
     """
     return Path(os.path.normpath(getattr(sys.modules["__main__"], "__file__", None) or (sys.argv or [""])[0]))
+
+
+def _script_names(entry: str) -> set[str]:
+    """What Python may call a script or folder that is listed under ``[ignore]``: nothing if it can never match."""
+    if entry in ("<stdin>", "-c"):
+        return {entry}
+    path = os.path.expanduser(entry)
+    if not os.path.isabs(path) or "\0" in path:
+        return set()
+    # Started from inside a symlinked folder, a script goes by its real path.
+    return {path, os.path.realpath(path)}
 
 
 def _is_console_handler(handler: logging.Handler) -> bool:
@@ -214,7 +229,7 @@ class Appriser:
         self.recursion_depth: int = recursion_depth
         self.apprise_obj: apprise.Apprise = apprise.Apprise()
         self.buffer: list[loguru.Message] = []
-        self._ignored_scripts: list[str] = []
+        self._ignored_scripts: set[str] = set()
 
     def install(self) -> None:
         """Arm every process-global side effect of this Appriser.
@@ -265,20 +280,28 @@ class Appriser:
         for path in map(os.path.expanduser, _CONFIG_PATHS):
             try:
                 sections |= _read_config(path)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):  # the latter for a home like /dev/null
                 continue
             except (OSError, UnicodeDecodeError) as e:
                 logger.warning(f"Skipping the logprise config {path}: {e}")
         if unknown := sections.keys() - known:
             logger.warning(f"Unknown sections in the logprise config: {', '.join(sorted(unknown))}")
 
-        self._ignored_scripts = sections["ignore"]
+        # A line that cannot be used is not quoted: it may be a service URL, password included, and what is
+        # logged can go out to the other services.
+        for number, script in enumerate(sections["ignore"], start=1):
+            if names := _script_names(script):
+                self._ignored_scripts |= names
+            else:
+                logger.warning(
+                    f"Skipping script {number} under [ignore] in the logprise config: not <stdin>, -c or a full path"
+                )
         for number, service in enumerate(sections["apprise"], start=1):
             if _SERVICE.match(service):
                 # Not add_config(): that logs the line, password included, at DEBUG.
                 self.apprise_obj.add(ConfigMemory(content=service, format=ConfigFormat.TEXT))  # type: ignore[no-untyped-call]
             else:
-                # apprise would quote the line in an error, and errors go out to the other services.
+                # Not left to apprise either: it would quote the line in an error.
                 logger.warning(f"Skipping service {number} under [apprise] in the logprise config: not a service URL")
 
     def _setup_interception_handler(self) -> None:

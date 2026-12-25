@@ -131,9 +131,9 @@ slack://tokenA/tokenB/tokenC/#channel
 
 Both sections are optional. When both files have the same section, the one in `~/.logprise.conf` is used. The file holds credentials, so only let the users who run your scripts read it.
 
-**`[apprise]`** lists services, one URL per line, as in an apprise [text config](https://github.com/caronc/apprise/wiki/config_text). They are used on top of apprise's own config files. A service that is listed more than once still gets each alert once.
+**`[apprise]`** lists services, one URL per line. They are used on top of apprise's own config files. A service that is listed more than once still gets each alert once.
 
-**`[ignore]`** lists scripts whose errors should not notify anyone. Each line is `<stdin>` (code piped into Python, such as a shell heredoc), `-c` (`python -c "..."`), or the path of a script or a folder of scripts. It is compared literally with the script Python was started with, never with arguments, piped data or log messages: `python job.py < data.csv` still notifies.
+**`[ignore]`** lists scripts whose errors should not notify anyone. Each line is `<stdin>` (code piped into Python, such as a shell heredoc), `-c` (`python -c "..."`), or the full path of a script or a folder of scripts (`~` works, patterns do not). Only the script Python was started with counts, never its arguments, piped data or log messages: `python job.py < data.csv` still notifies.
 
 An ignored script logs to the console as usual. A scheduled job that pipes its code into Python looks exactly like a one-off, so give it a file of its own if you want to hear from it.
 

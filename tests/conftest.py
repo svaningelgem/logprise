@@ -99,7 +99,7 @@ def no_host_logprise_config(tmp_path_factory: pytest.TempPathFactory) -> Generat
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("HOME", str(home))
         mp.setenv("USERPROFILE", str(home))  # what "~" means on Windows
-        mp.setattr(global_appriser, "_ignored_scripts", [])  # armed on import, before this fixture
+        mp.setattr(global_appriser, "_ignored_scripts", set())  # armed on import, before this fixture
         yield
 
 

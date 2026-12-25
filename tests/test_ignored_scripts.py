@@ -106,7 +106,8 @@ def test_only_listed_scripts_are_ignored(
         pytest.param(["-"], FAILS, False, id="heredoc"),
         pytest.param([], FAILS, False, id="heredoc without a dash"),
         pytest.param(["-c", FAILS], "", False, id="python -c"),
-        pytest.param(["scratch/probe.py"], "", False, id="script in an ignored folder"),
+        pytest.param(["link/probe.py"], "", False, id="script in an ignored folder"),
+        pytest.param(["scratch/probe.py"], "", False, id="script in the folder an ignored symlink points to"),
         pytest.param(["-m", "scratch.probe"], "", False, id="module whose package already imported logprise"),
         pytest.param(["job.py"], "data", True, id="job with data piped in"),
         pytest.param(["job.py", "<stdin>", "-c", "scratch/probe.py"], "", True, id="job with lookalike arguments"),
@@ -119,9 +120,10 @@ def test_real_python_processes(tmp_path: Path, args: list[str], stdin: str, noti
     scratch.mkdir()
     (scratch / "__init__.py").write_text("import logprise\n")
     (scratch / "probe.py").write_text(FAILS)
+    (tmp_path / "link").symlink_to(scratch)
     (tmp_path / "job.py").write_text(FAILS)
     (tmp_path / "worker_job.py").write_text(FAILS_IN_A_WORKER)
-    (tmp_path / ".logprise.conf").write_text(f"[apprise]\n[ignore]\n<stdin>\n-c\n{scratch}/\n")
+    (tmp_path / ".logprise.conf").write_text("[apprise]\n[ignore]\n<stdin>\n-c\n~/link/\n")
     env = os.environ | {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
 
     result = subprocess.run(
