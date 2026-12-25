@@ -27,6 +27,7 @@ class Appriser:
     apprise_obj: apprise.Apprise
     buffer: list[loguru.Message]
     recursion_depth: int = ...
+    first_error_delay: int | float = 60
     flush_interval: int | float = 3600
     notify_type: str | apprise.NotifyType
     body_format: str | NotifyFormat | None
@@ -36,6 +37,7 @@ class Appriser:
         *,
         apprise_trigger_level: int | str | loguru.Level = "ERROR",
         recursion_depth: int = ...,
+        first_error_delay: float = 60,
         flush_interval: float = 3600,
         notify_type: str | apprise.NotifyType = ...,
         body_format: str | NotifyFormat | None = ...,

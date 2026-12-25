@@ -7,6 +7,7 @@ import functools
 import html
 import inspect
 import logging
+import math
 import multiprocessing.process
 import multiprocessing.util
 import os
@@ -14,6 +15,7 @@ import re
 import sys
 import sysconfig
 import threading
+import time
 from contextvars import ContextVar
 from functools import partial
 from logging import StreamHandler
@@ -64,6 +66,9 @@ _delivering: Final[ContextVar[bool]] = ContextVar("logprise_delivering", default
 
 # An alert that a service refuses for its length is sent in parts, and keeps about this many times the limit.
 _MAX_PARTS: Final = 5
+
+# How many seconds the end of the program waits for an alert that is still being sent.
+_EXIT_TIMEOUT: Final = 30
 
 # A section in a later file replaces the same section of an earlier one.
 _CONFIG_PATHS: Final = ("/etc/logprise.conf", "~/.logprise.conf")
@@ -224,6 +229,7 @@ class Appriser:
         *,
         apprise_trigger_level: int | str | loguru.Level = "ERROR",
         recursion_depth: int = apprise.cli.DEFAULT_RECURSION_DEPTH,
+        first_error_delay: float = 60,
         flush_interval: float = 3600,
         notify_type: str | NotifyType = NotifyType.WARNING,
         body_format: str | NotifyFormat | None = NotifyFormat.TEXT,
@@ -232,10 +238,14 @@ class Appriser:
         self._pid: int = os.getpid()
         self._flush_thread: threading.Thread | None = None
         self._stop_event: threading.Event = threading.Event()
+        self._flushing: threading.Lock = threading.Lock()  # held while the flush thread sends an alert
 
         # Internal variables
         self._notification_level: int = loguru.logger.level("ERROR").no  # The default
         self.notification_level = apprise_trigger_level  # Let the property handle the conversion
+
+        self._first_error_delay: int | float = 60  # The default
+        self.first_error_delay = first_error_delay  # Let the property handle the conversion
 
         self._flush_interval: int | float = 3600  # The default
         self.flush_interval = flush_interval  # Let the property handle the conversion
@@ -287,7 +297,7 @@ class Appriser:
         # flush from atexit fails, and apprise reports that only at WARNING. threading's shutdown hooks
         # run last-registered first, so this flush comes before the pool's. The atexit cleanup still
         # restores the hooks and flushes what was logged after this point.
-        threading._register_atexit(self.send_notification)  # type: ignore[attr-defined]  # private; concurrent.futures uses it too
+        threading._register_atexit(self._flush_at_exit)  # type: ignore[attr-defined]  # private; concurrent.futures uses it too
         atexit.register(self.cleanup)
 
     def _load_default_config_paths(self) -> None:
@@ -435,6 +445,7 @@ class Appriser:
 
     def _restart_periodic_flush(self) -> None:
         """Called in every forked process: threads do not survive a fork."""
+        self._flushing = threading.Lock()  # the flush thread of the parent may have been holding it
         if not self._stop_event.is_set():
             self._start_periodic_flush()
 
@@ -516,6 +527,20 @@ class Appriser:
             original_excepthook(args)
 
     @property
+    def first_error_delay(self) -> int | float:
+        return self._first_error_delay
+
+    @first_error_delay.setter
+    def first_error_delay(self, value: float) -> None:
+        """Set how long the first error waits for others to join it."""
+        if not isinstance(value, int | float) or value <= 0:
+            raise ValueError(f"First error delay must be a positive number, got {value}")
+
+        if self._first_error_delay != value:
+            self._first_error_delay = value
+            self._apply_timing()
+
+    @property
     def flush_interval(self) -> int | float:
         return self._flush_interval
 
@@ -527,19 +552,43 @@ class Appriser:
 
         if self._flush_interval != value:
             self._flush_interval = value
-            if self._installed:
-                self.stop_periodic_flush()
-                self._start_periodic_flush()
+            self._apply_timing()
+
+    def _apply_timing(self) -> None:
+        """Have the flush thread use the new times."""
+        if self._installed:
+            self.stop_periodic_flush()
+            self._start_periodic_flush()
+
+    def _deadline(self, record: loguru.Record, started: float) -> float:
+        """When a message goes out at the latest, if the flush thread started at ``started``."""
+        if record["process"].id != os.getpid():
+            return started + self._flush_interval  # inherited in a fork: the parent sends it, unless it has ended
+        logged = min(record["time"].timestamp(), time.time())  # the clock may have been set back
+        # Without a service, an early flush would only throw the error away: one may still be added.
+        if record["level"].no >= logging.ERROR and len(self.apprise_obj):
+            return logged + min(self._first_error_delay, self._flush_interval)
+        return logged + self._flush_interval
 
     def _periodic_flush(self, stop_event: threading.Event | None = None) -> None:
-        """Periodically flush the log buffer until ``stop_event`` (this thread's own) is set."""
-        stop_event = stop_event or self._stop_event
-        while not stop_event.is_set():
-            # Wait for the specified interval but allow early termination
-            if stop_event.wait(self._flush_interval):
-                break
+        """Flush the log buffer until ``stop_event`` (this thread's own) is set.
 
-            self.send_notification()
+        The first error goes out after ``first_error_delay``. After an alert, the next one waits for ``flush_interval``.
+        """
+        stop_event = stop_event or self._stop_event
+        started = time.time()
+        # An error does not wake this thread, so it looks often enough to be in time for one.
+        look_again = min(self._first_error_delay, self._flush_interval)
+        while True:
+            deadline = min((self._deadline(message.record, started) for message in self.buffer), default=math.inf)
+            time_left = deadline - time.time()
+            if stop_event.wait(min(time_left, look_again)):
+                break
+            if self.buffer and time_left <= look_again:
+                with self._flushing:
+                    self.send_notification()
+                if stop_event.wait(self._flush_interval):
+                    break
 
     def _start_periodic_flush(self) -> None:
         """Start the periodic flush thread."""
@@ -601,10 +650,16 @@ class Appriser:
 
         # Always flush: a batch the exception hooks already delivered leaves an empty buffer (a no-op
         # here), and one they could not deliver gets its retry.
-        self.send_notification()
+        self._flush_at_exit()
 
         sys.excepthook = self._original_excepthook or sys.__excepthook__
         threading.excepthook = self._original_threading_excepthook or threading.__excepthook__
+
+    def _flush_at_exit(self) -> None:
+        """Send what is left, after the alert that the flush thread may be sending: the exit would cut that off."""
+        if self._flushing.acquire(timeout=_EXIT_TIMEOUT):
+            self._flushing.release()
+        self.send_notification()
 
     @property
     def notification_level(self) -> int:
