@@ -632,6 +632,9 @@ class Appriser:
                 )
             except BaseException as e:
                 logger.warning(f"Failed to send notification: {e}")
+                if not isinstance(e, Exception):  # a stop signal or Ctrl+C, which has to end the program
+                    self.buffer[:0] = [] if delivered else batch  # for the flush at exit
+                    raise
         if not delivered:
             logger.warning(
                 f"No notification target took the {len(batch)} buffered log record(s); keeping them for the next flush"
