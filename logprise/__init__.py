@@ -26,6 +26,7 @@ import loguru._logger
 from apprise import NotifyType
 from apprise.common import ConfigFormat, NotifyFormat, OverflowMode
 from apprise.config.memory import ConfigMemory
+from apprise.utils.disk import path_decode
 from loguru import logger
 
 from logprise._sinks import patch_logger_remove, protect
@@ -278,11 +279,10 @@ class Appriser:
         atexit.register(self.cleanup)
 
     def _load_default_config_paths(self) -> None:
-        config = apprise.AppriseConfig(asset=_asset())
-        for p in apprise.cli.DEFAULT_CONFIG_PATHS:
-            if (resolved := Path(p).expanduser().resolve().absolute()).is_file():
-                config.add(str(resolved))
-        self.apprise_obj.add(config)
+        """Use the config files of apprise's command line, in the same way."""
+        # os.path.isfile answers False for a path this user may not look at, where Path.is_file can raise
+        paths = [path for path in map(path_decode, apprise.cli.DEFAULT_CONFIG_PATHS) if os.path.isfile(path)]
+        self.apprise_obj.add(apprise.AppriseConfig(paths, asset=_asset(), recursion=self.recursion_depth))
 
     def _load_logprise_config(self) -> None:
         """Read the services and the ignored scripts. A broken file is reported and skipped."""
