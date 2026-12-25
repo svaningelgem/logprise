@@ -114,7 +114,16 @@ appriser.send_notification()
 appriser.clear()
 ```
 
-Notifications automatically flush when your program exits.
+Notifications automatically flush when your program exits. A program that is stopped from outside, by `timeout`, `systemctl stop` or `docker stop`, doesn't get that far, and what was still waiting is lost. To send it, turn the stop signal into a normal exit:
+
+```python
+import signal
+import sys
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+```
+
+Logprise doesn't do this for you, because Python only gets to run that function between its own steps: a program that hangs inside a C library, such as a database driver, would then no longer stop.
 
 ### Configuration File
 
