@@ -1,5 +1,7 @@
 import logging
+from collections.abc import Callable
 
+import pytest
 import pytest_mock
 from conftest import make_appriser
 from loguru import logger
@@ -103,3 +105,39 @@ def test_an_error_with_bad_format_args_is_still_logged(mocker: pytest_mock.Mocke
     assert [record["level"].name for record in records] == ["ERROR"]
     assert "order %s failed: %s" in records[0]["message"]
     assert "4711" in records[0]["message"]
+
+
+def helper(log: logging.Logger) -> None:
+    log.error("x", stacklevel=2)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda log: log.error("x"), id="error"),
+        pytest.param(lambda log: log.log(logging.ERROR, "x"), id="log"),
+        pytest.param(lambda log: log.exception("x"), id="exception"),
+        pytest.param(lambda log: logging.LoggerAdapter(log, {}).error("x"), id="adapter"),
+        pytest.param(helper, id="helper that names its caller"),
+    ],
+)
+def test_the_handlers_of_a_program_see_who_logged(
+    mocker: pytest_mock.MockerFixture, call: Callable[[logging.Logger], None]
+):
+    """The same place as without logprise."""
+    seen: list[tuple[str, str, int]] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append((record.pathname, record.funcName, record.lineno))
+
+    make_appriser()
+    log = logging.Logger("test.caller")
+    log.addHandler(Handler())
+
+    for method in (logging.Logger._log, logging.Logger._log.__wrapped__):
+        mocker.patch.object(logging.Logger, "_log", method)
+        call(log)
+
+    assert seen[0] == seen[1]
+    assert seen[0][0] == __file__

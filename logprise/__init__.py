@@ -373,7 +373,7 @@ class Appriser:
             return
 
         @functools.wraps(original_method)
-        def new_log_method(self: logging.Logger, *args: object, **kwargs: object) -> None:
+        def new_log_method(self: logging.Logger, *args: object, stacklevel: int = 1, **kwargs: object) -> None:
             # Every call: logging.config.dictConfig/fileConfig replace a logger's handlers wholesale, so a
             # handler attached only once would be gone for good. Re-attaching is cheap and keeps the
             # logger intercepted however often the host reconfigures logging.
@@ -386,7 +386,8 @@ class Appriser:
                 setattr(self, _INTERCEPTED_FLAG, True)
                 _strip_console_handlers(self)
 
-            return original_method(self, *args, **kwargs)
+            # One level more, or the host's own handlers take this function for the caller.
+            return original_method(self, *args, stacklevel=stacklevel + 1, **kwargs)
 
         # Mark our wrapper with a custom attribute
         setattr(new_log_method, _INTERCEPT_MARK, True)
