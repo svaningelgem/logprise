@@ -78,3 +78,28 @@ def test_bad_format_args_do_not_raise_out_of_the_logging_call(mocker: pytest_moc
     log.error("value: %s %s", 1)  # noqa: PLE1206  (must not raise)
 
     handle_error.assert_called_once()
+
+
+def test_a_failing_sink_does_not_raise_out_of_the_logging_call(mocker: pytest_mock.MockerFixture):
+    make_appriser()
+    handle_error = mocker.patch.object(InterceptHandler, "handleError")
+    logger.add(lambda message: 1 / 0, catch=False)
+
+    logging.getLogger("test.badsink").error("must not raise")
+
+    handle_error.assert_called_once()
+
+
+def test_an_error_with_bad_format_args_is_still_logged(mocker: pytest_mock.MockerFixture):
+    make_appriser()
+    mocker.patch.object(InterceptHandler, "handleError")
+    records: list[dict] = []
+    logger.add(lambda message: records.append(message.record), level=0)
+    log = logging.getLogger("test.badformat.text")
+    log.propagate = False  # as above
+
+    log.error("order %s failed: %s", 4711)  # noqa: PLE1206
+
+    assert [record["level"].name for record in records] == ["ERROR"]
+    assert "order %s failed: %s" in records[0]["message"]
+    assert "4711" in records[0]["message"]

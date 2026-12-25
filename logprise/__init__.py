@@ -120,6 +120,14 @@ def _script_names(entry: str) -> set[str]:
     return {path, os.path.realpath(path)}
 
 
+def _text(value: object) -> str:
+    """``str(value)``, also for something that cannot be turned into text."""
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__} that cannot be shown>"
+
+
 def _is_about_a_delivery(record: loguru.Record) -> bool:
     """Whether this is what apprise or logprise has to say about the alert that is being delivered.
 
@@ -187,8 +195,8 @@ class InterceptHandler(logging.Handler):
         record._has_been_handled_by_interceptor = True
 
         # logging promises never to raise out of a logging call: every stdlib handler routes a failure
-        # in its own emit() to handleError(). Keep that promise here too, otherwise a bad %-format in any
-        # library unwinds through the host's logging.error(...) call instead of printing a logging error.
+        # in its own emit() to handleError(). Keep that promise here too, otherwise a failing loguru sink
+        # unwinds through the host's logging.error(...) call instead of printing a logging error.
         try:
             self._forward(record)
         except Exception:
@@ -217,7 +225,12 @@ class InterceptHandler(logging.Handler):
         # Carry the originating stdlib logger name: sinks (the pytest plugin, user sinks) can then tell a
         # forwarded record from a native loguru call and keep the name the host's filters key on.
         logger_opt = logger.bind(_stdlib_logger=record.name).opt(depth=depth, exception=record.exc_info)
-        logger_opt.log(level, record.getMessage())
+        try:
+            message = record.getMessage()
+        except Exception:  # the arguments do not fit the text
+            self.handleError(record)
+            message = f"{_text(record.msg)} {_text(record.args)}"
+        logger_opt.log(level, message)
 
 
 # Custom Appriser class to manage notifications
@@ -435,7 +448,7 @@ class Appriser:
             run()
         except Exception as e:
             name = multiprocessing.process.current_process().name
-            logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {e}")
+            logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {_text(e)}")
             raise
 
     def _setup_recipient_tracking(self) -> None:
@@ -528,7 +541,7 @@ class Appriser:
     ) -> None:
         """Handle uncaught exceptions by logging and sending notifications."""
         logger.opt(exception=(exc_type, exc_value, exc_traceback)).error(
-            f"Uncaught exception: {exc_type.__name__}: {exc_value}"
+            f"Uncaught exception: {exc_type.__name__}: {_text(exc_value)}"
         )
 
         self.send_notification()
@@ -547,7 +560,7 @@ class Appriser:
         if args.exc_type is not SystemExit:
             logger.opt(exception=(args.exc_type, args.exc_value, args.exc_traceback)).error(
                 f"Uncaught exception in thread {args.thread.name if args.thread else get_ident()}:"
-                f" {args.exc_type.__name__}: {args.exc_value}"
+                f" {args.exc_type.__name__}: {_text(args.exc_value)}"
             )
 
             self.send_notification()

@@ -31,6 +31,32 @@ def test_thread_crash_does_not_silence_the_exit_flush(apprise_noop):
     assert any("must still be delivered at exit" in call["body"] for call in noop.calls)
 
 
+class SpeechlessError(Exception):
+    def __str__(self):
+        return self.args[0]  # not a string, which is a TypeError
+
+    __repr__ = __str__
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize(
+    "crash",
+    [
+        pytest.param(lambda error: sys.excepthook(SpeechlessError, error, None), id="program"),
+        pytest.param(
+            lambda error: threading.excepthook(ExceptHookArgs((SpeechlessError, error, None, None))), id="thread"
+        ),
+    ],
+)
+def test_an_exception_that_cannot_describe_itself_is_still_sent(apprise_noop, crash):
+    _, noop = apprise_noop
+
+    crash(SpeechlessError(503))
+
+    assert len(noop.calls) == 1
+    assert "SpeechlessError" in noop.calls[0]["body"]
+
+
 def test_sys_exit_in_a_thread_is_not_an_error():
     """threading.excepthook ignores SystemExit; ending a thread with sys.exit() must not page anyone."""
     threading.excepthook = threading.__excepthook__  # the stdlib default as the original: never chained

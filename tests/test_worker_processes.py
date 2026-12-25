@@ -171,6 +171,23 @@ def test_the_crash_of_a_worker_is_logged_once(worker: multiprocessing.Process, m
     assert messages == ["Uncaught exception in process A: RuntimeError: no luck"]
 
 
+def test_a_worker_whose_exception_cannot_describe_itself_is_still_reported(
+    worker: multiprocessing.Process, messages: list[str], mocker: MockerFixture
+) -> None:
+    class SpeechlessError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError
+
+    mocker.patch.object(worker, "run", side_effect=SpeechlessError)
+    make_appriser()
+
+    with pytest.raises(SpeechlessError):
+        worker._bootstrap()
+
+    assert len(messages) == 1
+    assert messages[0].startswith("Uncaught exception in process A: SpeechlessError: ")
+
+
 def test_a_pool_reports_the_errors_of_its_workers_itself(
     worker: multiprocessing.Process, messages: list[str], mocker: MockerFixture
 ) -> None:
