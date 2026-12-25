@@ -31,9 +31,10 @@ pip install logprise
 
 ## Quick Start
 
-**Step 1:** Configure notification service (create `~/.apprise` file):
+**Step 1:** Configure notification service (create `~/.logprise.conf` file):
 
-```text
+```ini
+[apprise]
 mailto://user:pass@gmail.com
 ```
 
@@ -43,18 +44,23 @@ mailto://user:pass@gmail.com
 from logprise import logger
 
 logger.info("Script started")
-logger.error("This triggers a notification")  # Sent when program exits or after 1 hour
+
+# The first error is sent after a minute, later ones every hour, and the rest when the program exits
+logger.error("This triggers a notification")
 ```
 
 That's it. Errors automatically trigger notifications. No configuration needed beyond setting up your notification service.
+
+Already using apprise? Its own config files, such as `~/.apprise`, [keep working too](#notification-services).
 
 ## Configuration
 
 ### Notification Services
 
-Apprise supports 100+ services. Configure them in `~/.apprise` (or other [standard locations](https://github.com/caronc/apprise/blob/master/apprise/cli.py)):
+Apprise supports 100+ services. List them under `[apprise]` in `~/.logprise.conf`, the [config file](#configuration-file):
 
-```text
+```ini
+[apprise]
 # Email
 mailto://user:pass@gmail.com
 
@@ -72,7 +78,7 @@ See [Apprise's service list](https://github.com/caronc/apprise/wiki) for all opt
 
 Some services limit the length of a message: Discord to 2,000 characters, Telegram to 4,096. An alert that is refused for its length is sent again in a few parts, and a huge one loses its middle. To decide that yourself, add `?overflow=split` or `?overflow=truncate` to the URL of the service.
 
-To keep them together with your other logprise settings, use the [logprise config file](#configuration-file) instead.
+Apprise's own config files keep working too: `~/.apprise` and its other [standard locations](https://github.com/caronc/apprise/blob/master/apprise/cli.py). Their services are used on top of those in your logprise config.
 
 You can also add services programmatically:
 
@@ -99,13 +105,16 @@ Default is ERROR (40).
 
 ### Timing Control
 
-Notifications batch to prevent spam. Control when they're sent:
+Notifications batch to prevent spam. The first error is sent after a minute, together with what was logged by then. Later errors are sent once an hour. When an hour passes without any, the next error counts as the first again. Control when they're sent:
 
 ```python
 from logprise import appriser
 
+# Change how long the first error waits (default: 60 seconds)
+appriser.first_error_delay = 300  # Send it after 5 minutes
+
 # Change flush interval (default: 3600 seconds)
-appriser.flush_interval = 1800  # Send every 30 minutes
+appriser.flush_interval = 1800  # Send later errors every 30 minutes
 
 # Send immediately
 appriser.send_notification()
@@ -113,6 +122,8 @@ appriser.send_notification()
 # Clear pending notifications without sending
 appriser.clear()
 ```
+
+If you don't want the early notification, set `first_error_delay` to the same value as `flush_interval`. Messages below ERROR, which you only get with a lower [notification level](#notification-level), wait for the flush interval, or go along with an error.
 
 Notifications automatically flush when your program exits. A program that is stopped from outside, by `timeout`, `systemctl stop` or `docker stop`, doesn't get that far, and what was still waiting is lost. To send it, turn the stop signal into a normal exit:
 
@@ -127,7 +138,7 @@ Logprise doesn't do this for you, because Python only gets to run that function 
 
 ### Configuration File
 
-Services and one-off scripts to ignore can share one file, `/etc/logprise.conf` or `~/.logprise.conf`:
+Besides your services, `~/.logprise.conf` can list one-off scripts to ignore. Use `/etc/logprise.conf` to set either for every user of the machine:
 
 ```ini
 [apprise]
@@ -203,7 +214,7 @@ logger.error("Error from loguru")
 ## How It Works
 
 1. **Automatic interception:** Logprise intercepts both loguru and standard library `logging`, redirecting all logs through a unified interface. Logprise never changes the root logger's level. Set it before the import, or afterwards with `logging.getLogger().setLevel(...)`; a plain `logging.basicConfig(level=...)` after the import is a no-op because the root logger already has a handler. Console handlers are replaced by loguru's own output; file and other handlers are left in place and keep receiving records
-2. **Smart batching:** Messages accumulate until flush interval or program exit
+2. **Smart batching:** The first error waits a minute for others to join it. After that, messages accumulate until flush interval or program exit
 3. **Exception capture:** Uncaught exceptions are logged and trigger immediate notification. A notification has the traceback without the values of your variables, since those may be passwords; the console does show them
 4. **Multiple services:** Send to multiple notification services simultaneously
 

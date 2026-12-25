@@ -103,6 +103,31 @@ def test_a_forked_process_flushes_on_the_interval(tmp_path: Path) -> None:
     assert received(tmp_path, code) == ["in the fork"]
 
 
+@needs_fork
+def test_a_forked_process_does_not_send_what_its_parent_has_waiting(tmp_path: Path) -> None:
+    code = """
+        appriser.first_error_delay = 0.1
+        logger.error("first")
+        time.sleep(0.5)
+        logger.error("second")  # waits for the interval
+        time.sleep(0.2)
+        if not os.fork():
+            time.sleep(0.5)
+            os._exit(0)
+        os.wait()
+        """
+
+    assert received(tmp_path, code) == ["first", "second"]
+
+
+def test_a_forked_process_does_not_wait_for_an_alert_that_its_parent_is_sending() -> None:
+    appriser = make_appriser()
+
+    with appriser._flushing:  # by the flush thread, which does not survive a real fork
+        appriser._restart_periodic_flush()
+        assert not appriser._flushing.locked()
+
+
 def test_a_forked_process_only_restarts_a_flush_that_was_running() -> None:
     appriser = make_appriser()
     parents_thread, parents_stop_event = appriser._flush_thread, appriser._stop_event
