@@ -1,9 +1,10 @@
-"""End-to-end check that a test's error logs never reach atexit's flush.
+"""End-to-end check that a test's error logs never reach the flush at exit.
 
-Spawns a real pytest subprocess so ``atexit`` actually fires. The inline test
-file registers its own ``atexit`` handler *after* importing logprise, so by
-LIFO order that handler runs *before* :meth:`Appriser.cleanup` -- capturing
-``len(appriser.buffer)`` at the moment cleanup is about to flush.
+Spawns a real pytest subprocess that actually exits. The inline test file
+registers its own shutdown hook with ``threading`` *after* importing logprise,
+so by LIFO order that hook runs *before* logprise's first flush -- capturing
+``len(appriser.buffer)`` at that moment. An ``atexit`` handler would be too
+late: that flush has emptied the buffer by then, whatever was in it.
 
 If the autouse buffer-clearing fixture in ``logprise.pytest_plugin`` did its
 job, the buffer is empty by then and the sentinel file reads ``"0"``.
@@ -21,7 +22,7 @@ def test_sessionfinish_clears_buffer(tmp_path: Path) -> None:
     test_file.write_text(
         textwrap.dedent(
             f"""\
-            import atexit
+            import threading
             from pathlib import Path
 
             import apprise
@@ -41,10 +42,9 @@ def test_sessionfinish_clears_buffer(tmp_path: Path) -> None:
                 _SENTINEL.write_text(str(len(appriser.buffer)))
 
 
-            # Registered AFTER logprise's own atexit(cleanup) -> fires FIRST in
-            # LIFO order, capturing the buffer state at the moment cleanup is
-            # about to run.
-            atexit.register(_record_buffer_state)
+            # Registered AFTER logprise's own hook -> fires FIRST in LIFO order,
+            # capturing the buffer state at the moment logprise is about to flush.
+            threading._register_atexit(_record_buffer_state)
 
 
             def test_emits_error() -> None:
@@ -60,6 +60,4 @@ def test_sessionfinish_clears_buffer(tmp_path: Path) -> None:
         check=True,
     )
 
-    assert sentinel.read_text() == "0", (
-        f"Expected appriser.buffer empty at atexit (sessionfinish hook ran); got {sentinel.read_text()!r}"
-    )
+    assert sentinel.read_text() == "0", f"Expected appriser.buffer empty at exit; got {sentinel.read_text()!r}"

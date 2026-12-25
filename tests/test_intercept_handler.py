@@ -1,5 +1,7 @@
 import logging
+from collections.abc import Callable
 
+import pytest
 import pytest_mock
 from conftest import make_appriser
 from loguru import logger
@@ -78,3 +80,64 @@ def test_bad_format_args_do_not_raise_out_of_the_logging_call(mocker: pytest_moc
     log.error("value: %s %s", 1)  # noqa: PLE1206  (must not raise)
 
     handle_error.assert_called_once()
+
+
+def test_a_failing_sink_does_not_raise_out_of_the_logging_call(mocker: pytest_mock.MockerFixture):
+    make_appriser()
+    handle_error = mocker.patch.object(InterceptHandler, "handleError")
+    logger.add(lambda message: 1 / 0, catch=False)
+
+    logging.getLogger("test.badsink").error("must not raise")
+
+    handle_error.assert_called_once()
+
+
+def test_an_error_with_bad_format_args_is_still_logged(mocker: pytest_mock.MockerFixture):
+    make_appriser()
+    mocker.patch.object(InterceptHandler, "handleError")
+    records: list[dict] = []
+    logger.add(lambda message: records.append(message.record), level=0)
+    log = logging.getLogger("test.badformat.text")
+    log.propagate = False  # as above
+
+    log.error("order %s failed: %s", 4711)  # noqa: PLE1206
+
+    assert [record["level"].name for record in records] == ["ERROR"]
+    assert "order %s failed: %s" in records[0]["message"]
+    assert "4711" in records[0]["message"]
+
+
+def helper(log: logging.Logger) -> None:
+    log.error("x", stacklevel=2)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda log: log.error("x"), id="error"),
+        pytest.param(lambda log: log.log(logging.ERROR, "x"), id="log"),
+        pytest.param(lambda log: log.exception("x"), id="exception"),
+        pytest.param(lambda log: logging.LoggerAdapter(log, {}).error("x"), id="adapter"),
+        pytest.param(helper, id="helper that names its caller"),
+    ],
+)
+def test_the_handlers_of_a_program_see_who_logged(
+    mocker: pytest_mock.MockerFixture, call: Callable[[logging.Logger], None]
+):
+    """The same place as without logprise."""
+    seen: list[tuple[str, str, int]] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append((record.pathname, record.funcName, record.lineno))
+
+    make_appriser()
+    log = logging.Logger("test.caller")
+    log.addHandler(Handler())
+
+    for method in (logging.Logger._log, logging.Logger._log.__wrapped__):
+        mocker.patch.object(logging.Logger, "_log", method)
+        call(log)
+
+    assert seen[0] == seen[1]
+    assert seen[0][0] == __file__

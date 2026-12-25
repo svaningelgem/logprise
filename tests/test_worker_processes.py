@@ -88,6 +88,27 @@ def test_every_process_alerts_about_its_own_errors_only(tmp_path: Path, method: 
     ]
 
 
+def test_a_spawned_process_can_get_the_logger(tmp_path: Path) -> None:
+    """loguru wants that, so that both processes can write to one file."""
+    code = """
+        def work(log):
+            log.error("through the logger it got")
+            logger.error("through its own")
+
+
+        if __name__ == "__main__":
+            multiprocessing.set_start_method("spawn")
+            logger.remove()
+            logger.add("both.log", enqueue=True)
+            worker = multiprocessing.Process(target=work, args=(logger,))
+            worker.start()
+            worker.join()
+            assert worker.exitcode == 0
+        """
+
+    assert received(tmp_path, code) == ["through its own", "through the logger it got"]
+
+
 @needs_fork
 def test_a_forked_process_flushes_on_the_interval(tmp_path: Path) -> None:
     """Threads do not survive a fork."""
@@ -169,6 +190,23 @@ def test_the_crash_of_a_worker_is_logged_once(worker: multiprocessing.Process, m
         worker._bootstrap()
 
     assert messages == ["Uncaught exception in process A: RuntimeError: no luck"]
+
+
+def test_a_worker_whose_exception_cannot_describe_itself_is_still_reported(
+    worker: multiprocessing.Process, messages: list[str], mocker: MockerFixture
+) -> None:
+    class SpeechlessError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError
+
+    mocker.patch.object(worker, "run", side_effect=SpeechlessError)
+    make_appriser()
+
+    with pytest.raises(SpeechlessError):
+        worker._bootstrap()
+
+    assert len(messages) == 1
+    assert messages[0].startswith("Uncaught exception in process A: SpeechlessError: ")
 
 
 def test_a_pool_reports_the_errors_of_its_workers_itself(

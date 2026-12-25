@@ -16,7 +16,7 @@ import sys
 import sysconfig
 import threading
 import time
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import partial
 from logging import StreamHandler
 from pathlib import Path
@@ -63,6 +63,9 @@ _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
 
 # Set while an alert is being delivered, also in the threads that apprise uses for it.
 _delivering: Final[ContextVar[bool]] = ContextVar("logprise_delivering", default=False)
+
+# Who has taken the alert that is being delivered, for a service that sends it to several recipients.
+_recipients: Final[ContextVar[list[object] | None]] = ContextVar("logprise_recipients", default=None)
 
 # An alert that a service refuses for its length is sent in parts, and keeps about this many times the limit.
 _MAX_PARTS: Final = 5
@@ -115,6 +118,14 @@ def _script_names(entry: str) -> set[str]:
         return set()
     # Started from inside a symlinked folder, a script goes by its real path.
     return {path, os.path.realpath(path)}
+
+
+def _text(value: object) -> str:
+    """``str(value)``, also for something that cannot be turned into text."""
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__} that cannot be shown>"
 
 
 def _is_about_a_delivery(record: loguru.Record) -> bool:
@@ -184,8 +195,8 @@ class InterceptHandler(logging.Handler):
         record._has_been_handled_by_interceptor = True
 
         # logging promises never to raise out of a logging call: every stdlib handler routes a failure
-        # in its own emit() to handleError(). Keep that promise here too, otherwise a bad %-format in any
-        # library unwinds through the host's logging.error(...) call instead of printing a logging error.
+        # in its own emit() to handleError(). Keep that promise here too, otherwise a failing loguru sink
+        # unwinds through the host's logging.error(...) call instead of printing a logging error.
         try:
             self._forward(record)
         except Exception:
@@ -214,7 +225,12 @@ class InterceptHandler(logging.Handler):
         # Carry the originating stdlib logger name: sinks (the pytest plugin, user sinks) can then tell a
         # forwarded record from a native loguru call and keep the name the host's filters key on.
         logger_opt = logger.bind(_stdlib_logger=record.name).opt(depth=depth, exception=record.exc_info)
-        logger_opt.log(level, record.getMessage())
+        try:
+            message = record.getMessage()
+        except Exception:  # the arguments do not fit the text
+            self.handleError(record)
+            message = f"{_text(record.msg)} {_text(record.args)}"
+        logger_opt.log(level, message)
 
 
 # Custom Appriser class to manage notifications
@@ -239,6 +255,7 @@ class Appriser:
         self._flush_thread: threading.Thread | None = None
         self._stop_event: threading.Event = threading.Event()
         self._flushing: threading.Lock = threading.Lock()  # held while the flush thread sends an alert
+        self._loading: threading.RLock = threading.RLock()  # held while apprise reads its config files
 
         # Internal variables
         self._notification_level: int = loguru.logger.level("ERROR").no  # The default
@@ -282,6 +299,7 @@ class Appriser:
         self._setup_sys_exception_hook()
         self._setup_threading_exception_hook()
         self._setup_process_exception_hook()
+        self._setup_recipient_tracking()
         self._start_periodic_flush()
         self._setup_forked_processes()
         self._setup_at_exit_cleanup()
@@ -355,7 +373,7 @@ class Appriser:
             return
 
         @functools.wraps(original_method)
-        def new_log_method(self: logging.Logger, *args: object, **kwargs: object) -> None:
+        def new_log_method(self: logging.Logger, *args: object, stacklevel: int = 1, **kwargs: object) -> None:
             # Every call: logging.config.dictConfig/fileConfig replace a logger's handlers wholesale, so a
             # handler attached only once would be gone for good. Re-attaching is cheap and keeps the
             # logger intercepted however often the host reconfigures logging.
@@ -368,7 +386,8 @@ class Appriser:
                 setattr(self, _INTERCEPTED_FLAG, True)
                 _strip_console_handlers(self)
 
-            return original_method(self, *args, **kwargs)
+            # One level more, or the host's own handlers take this function for the caller.
+            return original_method(self, *args, stacklevel=stacklevel + 1, **kwargs)
 
         # Mark our wrapper with a custom attribute
         setattr(new_log_method, _INTERCEPT_MARK, True)
@@ -430,12 +449,36 @@ class Appriser:
             run()
         except Exception as e:
             name = multiprocessing.process.current_process().name
-            logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {e}")
+            logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {_text(e)}")
             raise
+
+    def _setup_recipient_tracking(self) -> None:
+        """Note who takes an alert. apprise only says whether all recipients of a service did."""
+        original_method: Callable[..., None] = apprise.NotifyBase.mark_delivered
+
+        # Check if already intercepted by our method
+        if hasattr(original_method, _INTERCEPT_MARK):
+            return
+
+        @functools.wraps(original_method)
+        def new_mark_delivered(self: NotifyBase, key: object, per_message: bool = False) -> None:
+            recipients = _recipients.get()
+            if recipients is not None and not per_message:  # per message: something on the side, such as an icon
+                recipients.append(key)
+            original_method(self, key, per_message)
+
+        setattr(new_mark_delivered, _INTERCEPT_MARK, True)
+        apprise.NotifyBase.mark_delivered = new_mark_delivered  # type: ignore[method-assign]
 
     def _setup_forked_processes(self) -> None:
         multiprocessing.util.register_after_fork(self, Appriser._drop_inherited_logs)
         with contextlib.suppress(AttributeError):  # Windows cannot fork
+            # Not while another thread reads the config files: the new process would never see all services.
+            os.register_at_fork(
+                before=self._loading.acquire,
+                after_in_parent=self._loading.release,
+                after_in_child=self._loading.release,
+            )
             os.register_at_fork(after_in_child=self._restart_periodic_flush)
 
     def _drop_inherited_logs(self) -> None:
@@ -499,7 +542,7 @@ class Appriser:
     ) -> None:
         """Handle uncaught exceptions by logging and sending notifications."""
         logger.opt(exception=(exc_type, exc_value, exc_traceback)).error(
-            f"Uncaught exception: {exc_type.__name__}: {exc_value}"
+            f"Uncaught exception: {exc_type.__name__}: {_text(exc_value)}"
         )
 
         self.send_notification()
@@ -518,7 +561,7 @@ class Appriser:
         if args.exc_type is not SystemExit:
             logger.opt(exception=(args.exc_type, args.exc_value, args.exc_traceback)).error(
                 f"Uncaught exception in thread {args.thread.name if args.thread else get_ident()}:"
-                f" {args.exc_type.__name__}: {args.exc_value}"
+                f" {args.exc_type.__name__}: {_text(args.exc_value)}"
             )
 
             self.send_notification()
@@ -566,7 +609,7 @@ class Appriser:
             return started + self._flush_interval  # inherited in a fork: the parent sends it, unless it has ended
         logged = min(record["time"].timestamp(), time.time())  # the clock may have been set back
         # Without a service, an early flush would only throw the error away: one may still be added.
-        if record["level"].no >= logging.ERROR and len(self.apprise_obj):
+        if record["level"].no >= logging.ERROR and self._listed_services:
             return logged + min(self._first_error_delay, self._flush_interval)
         return logged + self._flush_interval
 
@@ -621,15 +664,26 @@ class Appriser:
         return self.apprise_obj.add(services=servers, asset=asset, tag=tag)
 
     @property
+    def _listed_services(self) -> list[NotifyBase]:
+        """Every service, as often as the config files and the code list it."""
+        # apprise reads its config files when they are first needed. Another thread sees no services until it is done.
+        with self._loading:
+            return list(self.apprise_obj)
+
+    @property
     def _services(self) -> list[NotifyBase]:
         """Every service once, however often the config files and the code list it."""
         unique: dict[object, NotifyBase] = {}
-        for service in self.apprise_obj:
+        for service in self._listed_services:
             # Not url_id(): that is the same for two recipients on one account. A custom service may leave its
             # recipients out of url() as well, so only apprise's own services can be duplicates.
             is_apprises_own = type(service).__module__.startswith("apprise.plugins.")
             unique.setdefault(service.url() if is_apprises_own else id(service), service)  # type: ignore[no-untyped-call]
         return list(unique.values())
+
+    def __reduce__(self) -> str:
+        """For loguru's logger, which can be copied and sent to other processes, and holds on to this object."""
+        return "appriser"
 
     def clear(self) -> None:
         """Discard any buffered logs that have not been sent yet."""
@@ -721,7 +775,7 @@ class Appriser:
         # straight back here) then land in the fresh buffer instead of being wiped after the send.
         batch, self.buffer = self.buffer, []
 
-        if not len(self.apprise_obj):
+        if not self._listed_services:
             # No services configured: skip notifying so apprise doesn't log
             # "There are no service(s) to notify" for every flush. Drop the
             # detached batch too -- services should have been configured by now,
@@ -773,11 +827,22 @@ class Appriser:
             body, resolved_format = text, body_format
             if resolved_format is None:
                 body, resolved_format = f"<pre>{html.escape(text)}</pre>", NotifyFormat.HTML
-            return bool(
-                apprise.Apprise(services=service).notify(
-                    title=title, notify_type=notify_type, body=body, body_format=resolved_format
-                )
+            recipients: list[object] = []
+            context = copy_context()
+            context.run(_recipients.set, recipients)
+            result = context.run(
+                apprise.Apprise(services=service).notify,
+                title=title,
+                notify_type=notify_type,
+                body=body,
+                body_format=resolved_format,
             )
+            if service.optional:  # to apprise it is a success then, whatever happened
+                success = any(attempt for outcome in result.results for attempt in outcome.attempts)
+            else:
+                success = bool(result)
+            # One of several recipients is enough. Otherwise it gets this alert again and again when another is gone.
+            return success or (len(service) > 1 and bool(recipients))
 
         if notify(message):
             return True

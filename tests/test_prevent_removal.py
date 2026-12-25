@@ -1,3 +1,4 @@
+import copy
 import sys
 
 import loguru
@@ -62,6 +63,26 @@ def test_every_installed_appriser_survives_logger_remove():
 
     assert [m.record["message"] for m in appriser.buffer] == ["seen by both"]
     assert [m.record["message"] for m in second.buffer] == ["seen by both"]
+
+
+def test_a_copy_of_the_logger_alerts_too():
+    """loguru's documentation makes independent loggers that way."""
+    logger.remove()
+    separate = copy.deepcopy(logger)
+
+    separate.error("from the copy")
+    separate.remove()
+    separate.error("from the copy after a remove")
+    logger.error("from the original")
+    logger.remove(_accumulator_handler_ids()[0])
+    logger.error("from the original after a remove")
+
+    assert [m.record["message"] for m in appriser.buffer] == [
+        "from the copy",
+        "from the copy after a remove",
+        "from the original",
+        "from the original after a remove",
+    ]
 
 
 def test_unprotecting_a_sink_twice_is_a_no_op():

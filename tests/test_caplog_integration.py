@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from logprise import logger
 
 
@@ -168,3 +170,89 @@ def test_logger_remove_inside_a_test_keeps_capturing(caplog):
         logger.warning("after remove")
 
     assert any("after remove" in record.message for record in caplog.records)
+
+
+cut_off = logging.getLogger("test.cut.off")
+cut_off.propagate = False  # before a test starts, which is when pytest looks
+
+
+@pytest.fixture
+def recipe(caplog):
+    """The ``caplog`` fixture from loguru's documentation, which a project may have already."""
+    handler_id = logger.add(
+        caplog.handler,
+        format="{message}",
+        level=0,
+        filter=lambda record: record["level"].no >= caplog.handler.level,
+        enqueue=False,
+    )
+    yield caplog
+    logger.remove(handler_id)
+
+
+def test_the_fixture_from_loguru_sees_a_record_once(recipe, monkeypatch):
+    just_cut_off = logging.getLogger("test.just.cut.off")
+    monkeypatch.setattr(just_cut_off, "propagate", False)
+
+    with recipe.at_level(logging.INFO):
+        logger.info("from loguru")
+        for log in (logging.getLogger("myapp"), cut_off, just_cut_off):
+            log.info(log.name)
+
+    assert recipe.messages == ["from loguru", "myapp", "test.cut.off", "test.just.cut.off"]
+
+
+def test_caplog_works_without_that_fixture_as_well(caplog):
+    """In a test after one that used it."""
+    with caplog.at_level(logging.INFO):
+        logger.info("from loguru")
+        logging.getLogger("myapp").info("from logging")
+
+    assert caplog.messages == ["from loguru", "from logging"]
+
+
+def test_the_level_of_caplog_applies(caplog):
+    """This sets it for everything, and the level of that one logger as well."""
+    caplog.set_level(logging.ERROR, logger="myapp")
+
+    logger.warning("from loguru")
+    logging.getLogger("other").warning("from logging")
+    logger.error("an error")
+
+    assert caplog.messages == ["an error"]
+
+
+def test_caplog_works_when_loguru_changes_inside(caplog, mocker):
+    """The plugin looks at private parts of loguru to recognise that fixture."""
+    mocker.patch("logprise.pytest_plugin.logger", spec=[])
+
+    with caplog.at_level(logging.INFO):
+        logger.info("from loguru")
+
+    assert caplog.messages == ["from loguru"]
+
+
+def test_a_logger_that_never_propagated_is_captured_once(caplog):
+    """pytest puts its handler on such a logger itself."""
+    with caplog.at_level(logging.INFO):
+        cut_off.warning("cut off")
+        cut_off.getChild("child").warning("below it")
+
+    assert caplog.messages == ["cut off", "below it"]
+
+
+def test_a_project_can_forward_logging_to_loguru_itself(caplog):
+    """With the handler from loguru's README."""
+
+    class InterceptHandler(logging.Handler):
+        def emit(self, record):
+            logger.log(record.levelno, record.getMessage())
+
+    handler = InterceptHandler()
+    logging.getLogger().addHandler(handler)
+    try:
+        logger.error("from loguru")
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    assert caplog.messages == ["from loguru"]

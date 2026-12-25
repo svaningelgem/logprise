@@ -43,9 +43,12 @@ def unprotect(sink: Callable[[loguru.Message], None]) -> None:
 @functools.wraps(_original_remove)
 def _remove_keeping_protected(self: loguru.Logger, handler_id: int | None = None) -> None:
     _original_remove(self, handler_id)
+    is_copy = getattr(self, "_core", None) is not getattr(logger, "_core", None)  # made by copy.deepcopy
     for sink, (current_id, level) in protected.items():
-        if handler_id is None or handler_id == current_id:
-            protected[sink] = (logger.add(sink, catch=False, diagnose=False, level=level), level)
+        if handler_id is None or (handler_id == current_id and not is_copy):
+            new_id = self.add(sink, catch=False, diagnose=False, level=level)
+            if not is_copy:
+                protected[sink] = (new_id, level)
 
 
 def patch_logger_remove() -> None:
