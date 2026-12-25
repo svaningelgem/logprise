@@ -277,11 +277,11 @@ class Appriser:
         """Read the services and the ignored scripts. A broken file is reported and skipped."""
         sections: dict[str, list[str]] = {"apprise": [], "ignore": []}
         known = set(sections)
-        for path in map(os.path.expanduser, _CONFIG_PATHS):
+        # Without a config there is nothing to report. That includes a home this user may not enter: a service
+        # that was started by root often keeps root's.
+        for path in filter(os.path.exists, map(os.path.expanduser, _CONFIG_PATHS)):
             try:
                 sections |= _read_config(path)
-            except (FileNotFoundError, NotADirectoryError):  # the latter for a home like /dev/null
-                continue
             except (OSError, UnicodeDecodeError) as e:
                 logger.warning(f"Skipping the logprise config {path}: {e}")
         if unknown := sections.keys() - known:
