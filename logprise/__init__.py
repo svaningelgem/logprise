@@ -16,7 +16,7 @@ import sys
 import sysconfig
 import threading
 import time
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import partial
 from logging import StreamHandler
 from pathlib import Path
@@ -63,6 +63,9 @@ _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
 
 # Set while an alert is being delivered, also in the threads that apprise uses for it.
 _delivering: Final[ContextVar[bool]] = ContextVar("logprise_delivering", default=False)
+
+# Who has taken the alert that is being delivered, for a service that sends it to several recipients.
+_recipients: Final[ContextVar[list[object] | None]] = ContextVar("logprise_recipients", default=None)
 
 # An alert that a service refuses for its length is sent in parts, and keeps about this many times the limit.
 _MAX_PARTS: Final = 5
@@ -283,6 +286,7 @@ class Appriser:
         self._setup_sys_exception_hook()
         self._setup_threading_exception_hook()
         self._setup_process_exception_hook()
+        self._setup_recipient_tracking()
         self._start_periodic_flush()
         self._setup_forked_processes()
         self._setup_at_exit_cleanup()
@@ -433,6 +437,24 @@ class Appriser:
             name = multiprocessing.process.current_process().name
             logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {e}")
             raise
+
+    def _setup_recipient_tracking(self) -> None:
+        """Note who takes an alert. apprise only says whether all recipients of a service did."""
+        original_method: Callable[..., None] = apprise.NotifyBase.mark_delivered
+
+        # Check if already intercepted by our method
+        if hasattr(original_method, _INTERCEPT_MARK):
+            return
+
+        @functools.wraps(original_method)
+        def new_mark_delivered(self: NotifyBase, key: object, per_message: bool = False) -> None:
+            recipients = _recipients.get()
+            if recipients is not None and not per_message:  # per message: something on the side, such as an icon
+                recipients.append(key)
+            original_method(self, key, per_message)
+
+        setattr(new_mark_delivered, _INTERCEPT_MARK, True)
+        apprise.NotifyBase.mark_delivered = new_mark_delivered  # type: ignore[method-assign]
 
     def _setup_forked_processes(self) -> None:
         multiprocessing.util.register_after_fork(self, Appriser._drop_inherited_logs)
@@ -787,11 +809,22 @@ class Appriser:
             body, resolved_format = text, body_format
             if resolved_format is None:
                 body, resolved_format = f"<pre>{html.escape(text)}</pre>", NotifyFormat.HTML
-            return bool(
-                apprise.Apprise(services=service).notify(
-                    title=title, notify_type=notify_type, body=body, body_format=resolved_format
-                )
+            recipients: list[object] = []
+            context = copy_context()
+            context.run(_recipients.set, recipients)
+            result = context.run(
+                apprise.Apprise(services=service).notify,
+                title=title,
+                notify_type=notify_type,
+                body=body,
+                body_format=resolved_format,
             )
+            if service.optional:  # to apprise it is a success then, whatever happened
+                success = any(attempt for outcome in result.results for attempt in outcome.attempts)
+            else:
+                success = bool(result)
+            # One of several recipients is enough. Otherwise it gets this alert again and again when another is gone.
+            return success or (len(service) > 1 and bool(recipients))
 
         if notify(message):
             return True

@@ -216,7 +216,7 @@ logger.error("Error from loguru")
 1. **Automatic interception:** Logprise intercepts both loguru and standard library `logging`, redirecting all logs through a unified interface. Logprise never changes the root logger's level. Set it before the import, or afterwards with `logging.getLogger().setLevel(...)`; a plain `logging.basicConfig(level=...)` after the import is a no-op because the root logger already has a handler. Console handlers are replaced by loguru's own output; file and other handlers are left in place and keep receiving records
 2. **Smart batching:** The first error waits a minute for others to join it. After that, messages accumulate until flush interval or program exit
 3. **Exception capture:** Uncaught exceptions are logged and trigger immediate notification. A notification has the traceback without the values of your variables, since those may be passwords; the console does show them
-4. **Multiple services:** Send to multiple notification services simultaneously
+4. **Multiple services:** Send to multiple notification services simultaneously. An alert is done once one of them has taken it. If none has, it is sent again at the next flush
 
 This means third-party libraries using standard `logging` will also trigger notifications when they log errors.
 
