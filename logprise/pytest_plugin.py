@@ -87,8 +87,6 @@ def _hand_to_root_handlers(message: loguru.Message) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    protect(_hand_to_root_handlers, level=0)
-
     # The configured services are real ones, so no test run may reach them. After it they are needed again: a program
     # can call pytest.main() and carry on.
     services, appriser.apprise_obj = appriser.apprise_obj, apprise.Apprise(asset=appriser.apprise_obj.asset)
@@ -98,6 +96,10 @@ def pytest_configure(config: pytest.Config) -> None:
         appriser.apprise_obj = services
 
     config.add_cleanup(give_back_services)
+
+    # Last, because apprise logs something above. A project's own root handler may send that back to loguru, which
+    # raises an error when a message returns to the sink it came from.
+    protect(_hand_to_root_handlers, level=0)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
