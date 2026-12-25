@@ -3,11 +3,11 @@
 logprise routes every record through loguru, and loguru bypasses ``logging``
 entirely, so neither pytest's ``caplog`` fixture nor the "Captured log call"
 section of a failure report would see anything on their own. This plugin adds
-one session-wide loguru sink that hands each message to the root logger's
-handlers, which is exactly where pytest installs its capture handlers for
-every test phase. Standard-library records that logprise intercepted are
-skipped when they still propagate to the root logger, because pytest already
-captured the original there with the right name, path and filters applied.
+one session-wide loguru sink that hands each message to pytest's capture
+handlers, which are on the root logger in every test phase. A handler that gets
+the message by itself is skipped. That is the case for most standard-library
+records that logprise intercepted: pytest already captured the original, with
+the right name, path and filters applied.
 
 The plugin is loaded automatically by pytest when logprise is installed,
 thanks to the pytest11 entry point defined in pyproject.toml.
@@ -15,13 +15,14 @@ thanks to the pytest11 entry point defined in pyproject.toml.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import TYPE_CHECKING, cast
 
 import apprise
 import pytest
 
-from logprise import appriser
+from logprise import appriser, logger
 from logprise._sinks import protect, unprotect
 
 
@@ -32,16 +33,6 @@ if TYPE_CHECKING:
     import loguru
 
 
-class _ForwardedRecord(logging.LogRecord):
-    """A LogRecord built from a loguru message.
-
-    The class attribute is the marker InterceptHandler checks, so handing the
-    record to the root logger never forwards it back into loguru.
-    """
-
-    _has_been_handled_by_interceptor = True
-
-
 def _to_log_record(record: loguru.Record) -> logging.LogRecord:
     """Build a standard LogRecord from a loguru record dict.
 
@@ -49,7 +40,7 @@ def _to_log_record(record: loguru.Record) -> logging.LogRecord:
     ``logging`` logger it was logged on; a native loguru call gets the module
     name loguru recorded.
     """
-    log_record = _ForwardedRecord(
+    log_record = logging.LogRecord(
         name=record["extra"].get("_stdlib_logger") or record["name"] or "logprise",
         level=record["level"].no,
         pathname=record["file"].path,
@@ -63,27 +54,59 @@ def _to_log_record(record: loguru.Record) -> logging.LogRecord:
     return log_record
 
 
+def _last_logger(logger_name: str) -> logging.Logger:
+    """The last logger that a ``logging`` record from this one propagates to."""
+    current = logging.getLogger(None if logger_name == "root" else logger_name)
+    while current.propagate and current.parent:
+        current = current.parent
+    return current
+
+
 def _reaches_root(logger_name: str) -> bool:
     """Whether a ``logging`` record from this logger propagates up to the root logger's handlers."""
-    root = logging.getLogger()
-    current = root if logger_name == "root" else logging.getLogger(logger_name)
-    chain: list[logging.Logger] = []
-    while current is not root:
-        chain.append(current)
-        current = current.parent or root
-    return all(ancestor.propagate for ancestor in chain)
+    return _last_logger(logger_name) is logging.getLogger()
 
 
-def _hand_to_root_handlers(message: loguru.Message) -> None:
+def _is_pytests_own(handler: logging.Handler) -> bool:
+    """Not one of the project: that may send everything to loguru, like the one in loguru's README."""
+    return any(cls.__module__ == "_pytest.logging" for cls in type(handler).__mro__)
+
+
+def _pytest_has_it(logger_name: str) -> bool:
+    """Whether pytest gets a ``logging`` record from this logger by itself."""
+    # It may also put its handlers on the loggers that do not propagate.
+    return _reaches_root(logger_name) or any(map(_is_pytests_own, _last_logger(logger_name).handlers))
+
+
+def _is_in_loguru(handler: logging.Handler) -> bool:
+    """Whether the project has added this handler to loguru, as the caplog fixture in loguru's documentation does."""
+    with contextlib.suppress(AttributeError):  # private to loguru
+        sinks = [added._sink for added in logger._core.handlers.values()]  # type: ignore[attr-defined]
+        return any(getattr(sink, "_handler", None) is handler for sink in sinks)
+    return False
+
+
+def _is_no_repeat(record: logging.LogRecord) -> bool:
+    """Reject a ``logging`` record that pytest has, when that same fixture brings it back from loguru."""
+    extra = getattr(record, "extra", None)
+    stdlib_logger = extra.get("_stdlib_logger") if isinstance(extra, dict) else None
+    return stdlib_logger is None or not _pytest_has_it(stdlib_logger)
+
+
+def _hand_to_pytest(message: loguru.Message) -> None:
     """Session-wide loguru sink feeding pytest's capture handlers on the root logger."""
     record = message.record
     stdlib_logger = record["extra"].get("_stdlib_logger")
-    if stdlib_logger is not None and _reaches_root(stdlib_logger):
-        return  # pytest's handlers on the root logger already captured the original record
+    if stdlib_logger is not None and _pytest_has_it(stdlib_logger):
+        return
 
     root = logging.getLogger()
-    if root.isEnabledFor(record["level"].no):
-        root.handle(_to_log_record(record))
+    if not root.isEnabledFor(record["level"].no):
+        return
+    log_record = _to_log_record(record)
+    for handler in root.handlers:
+        if _is_pytests_own(handler) and handler.level <= log_record.levelno and not _is_in_loguru(handler):
+            handler.handle(log_record)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -97,13 +120,16 @@ def pytest_configure(config: pytest.Config) -> None:
 
     config.add_cleanup(give_back_services)
 
-    # Last, because apprise logs something above. A project's own root handler may send that back to loguru, which
-    # raises an error when a message returns to the sink it came from.
-    protect(_hand_to_root_handlers, level=0)
+    protect(_hand_to_pytest, level=0)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    unprotect(_hand_to_root_handlers)
+    unprotect(_hand_to_pytest)
+
+
+def pytest_runtest_setup() -> None:
+    for handler in filter(_is_pytests_own, logging.getLogger().handlers):
+        handler.addFilter(_is_no_repeat)
 
 
 @pytest.fixture(autouse=True)
