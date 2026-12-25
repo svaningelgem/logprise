@@ -239,6 +239,7 @@ class Appriser:
         self._flush_thread: threading.Thread | None = None
         self._stop_event: threading.Event = threading.Event()
         self._flushing: threading.Lock = threading.Lock()  # held while the flush thread sends an alert
+        self._loading: threading.RLock = threading.RLock()  # held while apprise reads its config files
 
         # Internal variables
         self._notification_level: int = loguru.logger.level("ERROR").no  # The default
@@ -436,6 +437,12 @@ class Appriser:
     def _setup_forked_processes(self) -> None:
         multiprocessing.util.register_after_fork(self, Appriser._drop_inherited_logs)
         with contextlib.suppress(AttributeError):  # Windows cannot fork
+            # Not while another thread reads the config files: the new process would never see all services.
+            os.register_at_fork(
+                before=self._loading.acquire,
+                after_in_parent=self._loading.release,
+                after_in_child=self._loading.release,
+            )
             os.register_at_fork(after_in_child=self._restart_periodic_flush)
 
     def _drop_inherited_logs(self) -> None:
@@ -566,7 +573,7 @@ class Appriser:
             return started + self._flush_interval  # inherited in a fork: the parent sends it, unless it has ended
         logged = min(record["time"].timestamp(), time.time())  # the clock may have been set back
         # Without a service, an early flush would only throw the error away: one may still be added.
-        if record["level"].no >= logging.ERROR and len(self.apprise_obj):
+        if record["level"].no >= logging.ERROR and self._listed_services:
             return logged + min(self._first_error_delay, self._flush_interval)
         return logged + self._flush_interval
 
@@ -621,10 +628,17 @@ class Appriser:
         return self.apprise_obj.add(services=servers, asset=asset, tag=tag)
 
     @property
+    def _listed_services(self) -> list[NotifyBase]:
+        """Every service, as often as the config files and the code list it."""
+        # apprise reads its config files when they are first needed. Another thread sees no services until it is done.
+        with self._loading:
+            return list(self.apprise_obj)
+
+    @property
     def _services(self) -> list[NotifyBase]:
         """Every service once, however often the config files and the code list it."""
         unique: dict[object, NotifyBase] = {}
-        for service in self.apprise_obj:
+        for service in self._listed_services:
             # Not url_id(): that is the same for two recipients on one account. A custom service may leave its
             # recipients out of url() as well, so only apprise's own services can be duplicates.
             is_apprises_own = type(service).__module__.startswith("apprise.plugins.")
@@ -721,7 +735,7 @@ class Appriser:
         # straight back here) then land in the fresh buffer instead of being wiped after the send.
         batch, self.buffer = self.buffer, []
 
-        if not len(self.apprise_obj):
+        if not self._listed_services:
             # No services configured: skip notifying so apprise doesn't log
             # "There are no service(s) to notify" for every flush. Drop the
             # detached batch too -- services should have been configured by now,
