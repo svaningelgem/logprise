@@ -14,6 +14,7 @@ import re
 import sys
 import sysconfig
 import threading
+from contextvars import ContextVar
 from functools import partial
 from logging import StreamHandler
 from pathlib import Path
@@ -57,6 +58,9 @@ _UNSET: Final = _UnsetType()
 # Attribute names used as markers on objects we do not own (loggers, the patched _log).
 _INTERCEPTED_FLAG: Final = "_has_been_handled_by_interceptor"
 _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
+
+# Set while an alert is being delivered, also in the threads that apprise uses for it.
+_delivering: Final[ContextVar[bool]] = ContextVar("logprise_delivering", default=False)
 
 # An alert that a service refuses for its length is sent in parts, and keeps about this many times the limit.
 _MAX_PARTS: Final = 5
@@ -106,6 +110,14 @@ def _script_names(entry: str) -> set[str]:
         return set()
     # Started from inside a symlinked folder, a script goes by its real path.
     return {path, os.path.realpath(path)}
+
+
+def _is_about_a_delivery(record: loguru.Record) -> bool:
+    """Whether this is what apprise or logprise has to say about the alert that is being delivered.
+
+    That must not become the next alert: its delivery is logged as well, and so on without end.
+    """
+    return _delivering.get() and (record["name"] == __name__ or record["extra"].get("_stdlib_logger") == "apprise")
 
 
 def _is_console_handler(handler: logging.Handler) -> bool:
@@ -612,7 +624,7 @@ class Appriser:
 
     def accumulate_log(self, message: loguru.Message) -> None:
         """Accumulate logs that meet or exceed the notification level, unless this script is ignored."""
-        if message.record["level"].no < self.notification_level:
+        if message.record["level"].no < self.notification_level or _is_about_a_delivery(message.record):
             return
         # A worker process gets to know the script after it has imported this module, and Python forgets the script
         # as soon as it has ended.
@@ -670,19 +682,22 @@ class Appriser:
         # to the healthy targets on every flush (#167). The batch is done as soon as any target took
         # it; a batch nobody could deliver goes back for the next attempt.
         delivered = False
-        for service in self._services:
-            try:
-                delivered = self._deliver(service, message, title, notify_type, body_format) or delivered
-            except BaseException as e:
-                logger.warning(f"Failed to send notification: {e}")
-                if not isinstance(e, Exception):  # a stop signal or Ctrl+C, which has to end the program
-                    self.buffer[:0] = [] if delivered else batch  # for the flush at exit
-                    raise
-        if not delivered:
-            logger.warning(
-                f"No notification target took the {len(batch)} buffered log record(s); keeping them for the next flush"
-            )
-            self.buffer[:0] = batch  # ahead of whatever accumulated meanwhile
+        token = _delivering.set(True)
+        try:
+            for service in self._services:
+                try:
+                    delivered = self._deliver(service, message, title, notify_type, body_format) or delivered
+                except Exception as e:
+                    logger.warning(f"Failed to send notification: {e}")
+            if not delivered:
+                logger.warning(
+                    f"No notification target took the {len(batch)} buffered log record(s);"
+                    " keeping them for the next flush"
+                )
+        finally:  # also after a stop signal or Ctrl+C, which has to end the program
+            _delivering.reset(token)
+            if not delivered:
+                self.buffer[:0] = batch  # ahead of whatever accumulated meanwhile
 
     @staticmethod
     def _deliver(
