@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures.thread  # noqa: F401  # registers the pool's shutdown hook before ours, so ours runs first
+import configparser
 import functools
 import html
 import inspect
 import logging
+import os
 import sys
 import sysconfig
 import threading
@@ -50,6 +52,17 @@ _UNSET: Final = _UnsetType()
 # Attribute names used as markers on objects we do not own (loggers, the patched _log).
 _INTERCEPTED_FLAG: Final = "_has_been_handled_by_interceptor"
 _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
+
+# Later files win, key by key.
+_CONFIG_PATHS: Final = ("/etc/logprise.conf", "~/.logprise.conf")
+
+
+def _running_script() -> Path:
+    """What this process runs: a path, ``<stdin>`` or ``-c``.
+
+    Not known yet at import: ``python -m pkg.job`` imports pkg before ``__main__`` gets the path of the job.
+    """
+    return Path(os.path.normpath(getattr(sys.modules["__main__"], "__file__", None) or (sys.argv or [""])[0]))
 
 
 def _is_console_handler(handler: logging.Handler) -> bool:
@@ -181,6 +194,7 @@ class Appriser:
         self.recursion_depth: int = recursion_depth
         self.apprise_obj: apprise.Apprise = apprise.Apprise()
         self.buffer: list[loguru.Message] = []
+        self._ignored_scripts: list[str] = []
 
     def install(self) -> None:
         """Arm every process-global side effect of this Appriser.
@@ -196,6 +210,7 @@ class Appriser:
         self._installed = True
 
         self._load_default_config_paths()
+        self._load_ignored_scripts()
         self._setup_interception_handler()
         self._setup_sys_exception_hook()
         self._setup_threading_exception_hook()
@@ -222,6 +237,15 @@ class Appriser:
             if (resolved := Path(p).expanduser().resolve().absolute()).is_file():
                 config.add(str(resolved))
         self.apprise_obj.add(config)
+
+    def _load_ignored_scripts(self) -> None:
+        """Read which scripts never notify. A broken file is reported and ignores nothing."""
+        config = configparser.ConfigParser(interpolation=None)
+        try:
+            config.read(map(os.path.expanduser, _CONFIG_PATHS), encoding="utf-8")
+            self._ignored_scripts = [s for s in config.get("ignore", "script", fallback="").splitlines() if s]
+        except (configparser.Error, UnicodeDecodeError) as e:
+            logger.warning(f"Not filtering notifications, invalid logprise config: {e}")
 
     def _setup_interception_handler(self) -> None:
         # The root logger keeps everything the host gave it: its level (the apprise trigger level is a
@@ -463,8 +487,11 @@ class Appriser:
             raise TypeError(f"'{value}' is {type(value)}, expecting int/str/Level")
 
     def accumulate_log(self, message: loguru.Message) -> None:
-        """Accumulate logs that meet or exceed the notification level."""
-        if message.record["level"].no >= self.notification_level:
+        """Accumulate logs that meet or exceed the notification level, unless this script is ignored."""
+        if message.record["level"].no < self.notification_level:
+            return
+        script = _running_script()
+        if not any(script.is_relative_to(ignored) for ignored in self._ignored_scripts):
             self.buffer.append(message)
 
     def send_notification(

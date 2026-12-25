@@ -112,6 +112,22 @@ appriser.clear()
 
 Notifications automatically flush when your program exits.
 
+### Ignoring One-Off Scripts
+
+Keep throwaway scripts from notifying anyone by listing them in `/etc/logprise.conf`, or in `~/.logprise.conf`, which takes precedence:
+
+```ini
+[ignore]
+script =
+    <stdin>
+    -c
+    /tmp/
+```
+
+Each line is `<stdin>` (code piped into Python, such as a shell heredoc), `-c` (`python -c "..."`), or the path of a script or a folder of scripts. It is compared literally with the script Python was started with, never with arguments, piped data or log messages: `python job.py < data.csv` still notifies.
+
+An ignored script logs to the console as usual. A scheduled job that pipes its code into Python looks exactly like a one-off, so give it a file of its own if you want to hear from it.
+
 ## Use Cases
 
 **Long-running scripts:**

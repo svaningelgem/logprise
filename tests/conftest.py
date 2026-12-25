@@ -8,7 +8,7 @@ import apprise.cli
 import pytest
 from apprise import NotifyBase, NotifyType
 
-from logprise import Appriser, logger
+from logprise import Appriser, appriser as global_appriser, logger
 from logprise._sinks import unprotect
 
 
@@ -85,6 +85,21 @@ def no_host_apprise_config() -> Generator[None, None, None]:
     """
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(apprise.cli, "DEFAULT_CONFIG_PATHS", [])
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_host_logprise_config(tmp_path_factory: pytest.TempPathFactory) -> Generator[None, None, None]:
+    """Never apply the developer's own ignore list: it may cover the very folder the tests run scripts from.
+
+    ``~/.logprise.conf`` overrides ``/etc/logprise.conf``, and the scripts the tests spawn inherit this home.
+    """
+    home = tmp_path_factory.mktemp("home")
+    (home / ".logprise.conf").write_text("[ignore]\nscript =\n")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", str(home))
+        mp.setenv("USERPROFILE", str(home))  # what "~" means on Windows
+        mp.setattr(global_appriser, "_ignored_scripts", [])  # armed on import, before this fixture
         yield
 
 
