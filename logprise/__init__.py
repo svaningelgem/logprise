@@ -186,6 +186,13 @@ def _sender(record: dict[str, Any]) -> int:
     return cast("int", record["sent_by"] if "sent_by" in record else record["process"].id)
 
 
+def _emptied(buffer: list[loguru.Message]) -> list[loguru.Message]:
+    """A new buffer of the same kind: a program can have put in its own, such as a deque with a maximum length."""
+    new = copy.copy(buffer)
+    new.clear()
+    return new
+
+
 def _own_record(message: loguru.Message) -> loguru.Record | None:
     """The record of what this process has to send: not of what a fork inherited, nor of text that a program added."""
     record = getattr(message, "record", None)
@@ -392,6 +399,7 @@ class Appriser:
         self._load_logprise_config()
         if _is_worker_of_a_test():
             self.apprise_obj.clear()  # the plugin for pytest can only do that in its own process
+            self._ignored_scripts.clear()
         elif "logprise.pytest_plugin" not in sys.modules:
             os.environ.pop(_TEST_RUN, None)  # a test has started this program, but the workers of that are its own
         self._setup_interception_handler()
@@ -770,7 +778,7 @@ class Appriser:
 
     def _has_error(self) -> bool:
         """Whether an error is waiting that can go out early."""
-        records = filter(None, map(_own_record, self.buffer))
+        records = filter(None, map(_own_record, list(self.buffer)))
         # Without a service, an early flush would only throw the error away: one may still be added.
         return any(record["level"].no >= logging.ERROR for record in records) and bool(self._listed_services)
 
@@ -778,7 +786,7 @@ class Appriser:
         """When the waiting messages go out at the latest."""
         self._last_flush = min(self._last_flush, time.time())  # the clock may have been set back
         has_error, deadline = self._has_error(), math.inf
-        for message in self.buffer:
+        for message in list(self.buffer):  # a deque must not grow meanwhile
             since, delay = self._last_flush, self._flush_interval
             if record := _own_record(message):
                 logged = min(record["time"].timestamp(), time.time())  # the clock may have been set back
@@ -993,11 +1001,21 @@ class Appriser:
         # Detach the batch before delivering. Records that arrive while a send is in flight (the flush
         # thread runs concurrently with the host, and a target's own error logging is intercepted
         # straight back here) then land in the fresh buffer instead of being wiped after the send.
-        batch, self.buffer = self.buffer, []
+        batch, self.buffer = self.buffer, _emptied(self.buffer)
         try:
+            batch = batch if isinstance(batch, list) else list(batch)
             self._deliver_batch(batch, title, notify_type, body_format)
         finally:  # also after a stop signal or Ctrl+C, which has to end the program
-            self.buffer[:0] = batch  # ahead of whatever accumulated meanwhile
+            self._put_back(batch)
+
+    def _put_back(self, batch: list[loguru.Message]) -> None:
+        """Add these messages again, ahead of whatever accumulated meanwhile."""
+        if isinstance(self.buffer, list):
+            self.buffer[:0] = batch
+            return
+        with contextlib.suppress(IndexError):  # a deque that is full: the oldest messages do not fit any more
+            for message in reversed(batch):
+                self.buffer.insert(0, message)
 
     def _deliver_batch(
         self,

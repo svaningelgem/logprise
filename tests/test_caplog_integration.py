@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import logging
 import threading
+import time
 import unittest
 import weakref
 
@@ -129,6 +130,41 @@ def test_native_loguru_records_carry_the_module_name(caplog):
         logger.info("native")
 
     assert caplog.record_tuples == [(__name__, logging.INFO, "native")]
+
+
+@pytest.mark.parametrize("clock", ["time", "time_ns"])  # Python up to 3.12, and newer
+def test_a_test_can_replace_the_clock(caplog, mocker, clock):
+    """It has as many times as its own code needs, and a new LogRecord would take one."""
+    mocker.patch(f"time.{clock}", side_effect=[1, 2])
+
+    first = getattr(time, clock)()
+    logger.error("in between")
+    second = getattr(time, clock)()
+
+    assert (first, second) == (1, 2)
+    assert caplog.messages == ["in between"]
+
+
+def test_records_are_like_those_of_python(caplog):
+    """In when they were made, for example, and by which thread."""
+
+    def log():
+        logger.error("from loguru")
+        logging.getLogger("stdlib").error("from logging")
+
+    thread = threading.Thread(target=log, name="worker")
+    thread.start()
+    thread.join()
+
+    ours, pythons = (vars(record) for record in caplog.records)
+    assert ours["threadName"] == "worker"
+    for name in ("thread", "threadName", "process", "processName", "filename", "module", "args", "stack_info"):
+        assert ours[name] == pythons[name]
+    assert {name for name in pythons if not name.startswith("_")} == set(ours)
+    assert pythons["created"] - 1 < ours["created"] <= pythons["created"]
+    assert ours["msecs"] == int(ours["created"] % 1 * 1000)
+    age = pythons["created"] - ours["created"]
+    assert pythons["relativeCreated"] - ours["relativeCreated"] == pytest.approx(age * 1000, abs=1)
 
 
 def test_non_propagating_logger_is_still_captured(caplog):

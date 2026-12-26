@@ -132,3 +132,60 @@ def test_real_python_processes(tmp_path: Path, args: list[str], stdin: str, noti
 
     assert "boom" in result.stderr  # logged either way
     assert ("NOTIFIED" in result.stdout) is notifies
+
+
+# The workers of pytest-xdist run as "-c" as well.
+RUNS_TESTS = """\
+import pytest
+from logprise import appriser, logger
+
+print("exit code", int(pytest.main(["-q", "-p", "no:cacheprovider"])))
+logger.error("after the tests")
+print("waiting afterwards:", len(appriser.buffer))
+"""
+IN_A_TEST = """\
+from logprise import appriser, logger
+
+
+def test_it():
+    logger.error("boom")
+    assert len(appriser.buffer) == 1
+"""
+IN_A_WORKER_OF_A_TEST = """\
+import multiprocessing
+import sys
+
+from logprise import appriser, logger
+
+
+def work():
+    logger.error("boom")
+    sys.exit(len(appriser.buffer))
+
+
+def test_it():
+    process = multiprocessing.get_context("spawn").Process(target=work)
+    process.start()
+    process.join()
+    assert process.exitcode == 1
+"""
+
+
+@pytest.mark.parametrize("test", [IN_A_TEST, IN_A_WORKER_OF_A_TEST], ids=["test", "worker of a test"])
+def test_a_test_run_does_not_use_the_list(tmp_path: Path, test: str) -> None:
+    """What is on this machine must not decide whether a test passes. It does apply to the program around the run."""
+    (tmp_path / ".logprise.conf").write_text("[apprise]\n[ignore]\n-c\n")
+    (tmp_path / "test_it.py").write_text(test)
+
+    result = subprocess.run(
+        [sys.executable, "-c", RUNS_TESTS],
+        cwd=tmp_path,
+        env=os.environ | {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert "exit code 0" in result.stdout, result.stdout + result.stderr
+    assert "waiting afterwards: 0" in result.stdout
