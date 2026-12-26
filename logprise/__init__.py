@@ -21,7 +21,7 @@ from functools import partial
 from logging import StreamHandler
 from pathlib import Path
 from threading import get_ident
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 import apprise.cli
 import loguru
@@ -32,7 +32,7 @@ from apprise.config.memory import ConfigMemory
 from apprise.utils.disk import path_decode
 from loguru import logger
 
-from logprise._sinks import patch_logger_remove, protect
+from logprise._sinks import comes_from_loguru, patch_logger_remove, protect
 
 
 if TYPE_CHECKING:
@@ -128,6 +128,36 @@ def _text(value: object) -> str:
         return f"<{type(value).__name__} that cannot be shown>"
 
 
+@functools.lru_cache(maxsize=1024)
+def _comparable(filename: str) -> str:
+    """The full path of a source file. It takes a look at the disk, and every logging call needs that of some files."""
+    path = Path(filename)
+    with contextlib.suppress(OSError):  # one like "<stdin>" is not absolute, and the current folder may be gone
+        path = path.resolve()
+    return path.as_posix().lower()
+
+
+def _steps_to_caller(frame: types.FrameType | None, record: logging.LogRecord) -> int:
+    """How far above ``frame`` the place is that ``logging`` found for this record; 0 if it is not there.
+
+    An error tracker can stand in between, and a call with a ``stacklevel`` names another place itself.
+    """
+    if record.pathname == __file__:  # another library has replaced Logger._log as well, without counting itself
+        return 0
+    place, steps = (record.pathname, record.lineno, record.funcName), 0
+    while frame is not None:
+        if (frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name) == place:
+            return steps
+        frame, steps = frame.f_back, steps + 1
+    return 0
+
+
+def _sender(record: dict[str, Any]) -> int:
+    """The process that has to send this. loguru's own id does not tell: a process can log what it gets from another."""
+    # A sink of the program can have put it into the buffer as it was.
+    return cast("int", record["sent_by"] if "sent_by" in record else record["process"].id)
+
+
 def _is_about_a_delivery(record: loguru.Record) -> bool:
     """Whether this is what apprise or logprise has to say about the alert that is being delivered.
 
@@ -176,7 +206,7 @@ class InterceptHandler(logging.Handler):
     CURRENT_FILENAME: ClassVar[str] = Path(__file__).resolve().absolute().as_posix().lower()
 
     def _should_ignore_this_frame(self, frame: types.FrameType) -> bool:
-        filename = Path(frame.f_code.co_filename).resolve().absolute().as_posix().lower()
+        filename = _comparable(frame.f_code.co_filename)
         if filename == self.CURRENT_FILENAME:
             return True
         if "jetbrains/intellij" in filename:
@@ -188,7 +218,7 @@ class InterceptHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         # Skip if this is a propagated record we've already handled
-        if hasattr(record, "_has_been_handled_by_interceptor"):
+        if hasattr(record, "_has_been_handled_by_interceptor") or comes_from_loguru(record):
             return
 
         # Mark record as handled to prevent duplicate processing
@@ -221,6 +251,7 @@ class InterceptHandler(logging.Handler):
             depth += 1
         if frame is None:
             depth = 0  # walked off the top (e.g. python -c): attribute to this handler rather than raise
+        depth += _steps_to_caller(frame, record)
 
         # Carry the originating stdlib logger name: sinks (the pytest plugin, user sinks) can then tell a
         # forwarded record from a native loguru call and keep the name the host's filters key on.
@@ -365,7 +396,7 @@ class Appriser:
         _strip_console_handlers(root)
         _ensure_intercepted(root)
 
-        # Typed loosely on purpose: the wrapper forwards whatever signature this Python's _log has.
+        # Typed loosely on purpose: another library may have replaced it.
         original_method: Callable[..., None] = logging.Logger._log
 
         # Check if already intercepted by our method
@@ -373,7 +404,14 @@ class Appriser:
             return
 
         @functools.wraps(original_method)
-        def new_log_method(self: logging.Logger, *args: object, stacklevel: int = 1, **kwargs: object) -> None:
+        def new_log_method(
+            self: logging.Logger,
+            level: int,
+            msg: object,
+            args: object,
+            *by_position: object,
+            **others: object,
+        ) -> None:
             # Every call: logging.config.dictConfig/fileConfig replace a logger's handlers wholesale, so a
             # handler attached only once would be gone for good. Re-attaching is cheap and keeps the
             # logger intercepted however often the host reconfigures logging.
@@ -386,8 +424,10 @@ class Appriser:
                 setattr(self, _INTERCEPTED_FLAG, True)
                 _strip_console_handlers(self)
 
+            others |= zip(("exc_info", "extra", "stack_info", "stacklevel"), by_position, strict=False)
             # One level more, or the host's own handlers take this function for the caller.
-            return original_method(self, *args, stacklevel=stacklevel + 1, **kwargs)
+            others["stacklevel"] = cast("int", others.get("stacklevel", 1)) + 1
+            return original_method(self, level, msg, args, **others)
 
         # Mark our wrapper with a custom attribute
         setattr(new_log_method, _INTERCEPT_MARK, True)

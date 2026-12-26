@@ -10,12 +10,14 @@ took out.
 from __future__ import annotations
 
 import functools
+import inspect
 from typing import TYPE_CHECKING, Final
 
 from loguru import logger
 
 
 if TYPE_CHECKING:
+    import logging
     from collections.abc import Callable
 
     import loguru
@@ -49,6 +51,16 @@ def _remove_keeping_protected(self: loguru.Logger, handler_id: int | None = None
             new_id = self.add(sink, catch=False, diagnose=False, level=level)
             if not is_copy:
                 protected[sink] = (new_id, level)
+
+
+def comes_from_loguru(record: logging.LogRecord) -> bool:
+    """Whether loguru passes this on, with a handler such as the PropagateHandler in its README."""
+    if not isinstance(getattr(record, "extra", None), dict):  # a program can have that in its own records as well
+        return False
+    frame = inspect.currentframe()
+    while frame is not None and frame.f_globals.get("__name__") != "loguru._simple_sinks":
+        frame = frame.f_back
+    return frame is not None
 
 
 def patch_logger_remove() -> None:
