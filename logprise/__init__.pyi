@@ -27,6 +27,7 @@ class InterceptHandler(logging.Handler):
 class Appriser:
     apprise_obj: apprise.Apprise
     buffer: list[loguru.Message]
+    _ignored_scripts: set[str]
     recursion_depth: int = ...
     first_error_delay: int | float = 60
     flush_interval: int | float = 3600

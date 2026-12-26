@@ -16,6 +16,7 @@ thanks to the pytest11 entry point defined in pyproject.toml.
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -23,7 +24,7 @@ import sys
 import threading
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import apprise
 import pytest
@@ -34,7 +35,6 @@ from logprise._sinks import comes_from_loguru, protect, protected, unprotect
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from logging import _SysExcInfoType
 
     import loguru
 
@@ -46,6 +46,10 @@ _TEST_RUNNERS: Final = re.compile(
 )
 
 
+# To be copied: a new LogRecord asks for the time, and a test can have replaced that with a list of times.
+_BLANK: Final = logging.LogRecord("", 0, "", 0, "", (), None)
+
+
 def _to_log_record(record: loguru.Record) -> logging.LogRecord:
     """Build a standard LogRecord from a loguru record dict.
 
@@ -53,17 +57,27 @@ def _to_log_record(record: loguru.Record) -> logging.LogRecord:
     ``logging`` logger it was logged on; a native loguru call gets the module
     name loguru recorded.
     """
-    log_record = logging.LogRecord(
+    created = record["time"].timestamp()
+    log_record = copy.copy(_BLANK)
+    vars(log_record).update(
         name=record["extra"].get("_stdlib_logger") or record["name"] or "logprise",
-        level=record["level"].no,
+        levelno=record["level"].no,
+        levelname=record["level"].name,
         pathname=record["file"].path,
+        filename=record["file"].name,
+        module=record["module"],
         lineno=record["line"],
+        funcName=record["function"],
         msg=record["message"],
-        args=(),
-        exc_info=cast("_SysExcInfoType | None", record["exception"]),
-        func=record["function"],
+        exc_info=record["exception"],
+        created=created,
+        msecs=created % 1 * 1000 // 1,
+        relativeCreated=_BLANK.relativeCreated + (created - _BLANK.created) * 1000,
+        thread=record["thread"].id,
+        threadName=record["thread"].name,
+        process=record["process"].id,
+        processName=record["process"].name,
     )
-    log_record.levelname = record["level"].name
     return log_record
 
 
@@ -185,15 +199,16 @@ def _ends_with_the_run(config: pytest.Config) -> bool:
 
 
 def pytest_addoption(pluginmanager: pytest.PytestPluginManager) -> None:
-    """Set the configured services aside: they are real ones, so no test run may reach them.
+    """Set the config aside: its services are real ones, and what is on a machine must not decide what a test sees.
 
     pytest calls this as soon as it has loaded the plugin, which is before any conftest. What the project logs when that
     imports it belongs to the run, and a service that it adds stays.
     """
     config: pytest.Config = pluginmanager.getplugin("pytestconfig")
     is_inside_a_test = _hand_to_pytest in protected  # which belongs to another run
-    services, waiting = appriser.apprise_obj, appriser.buffer
+    services, waiting, ignored = appriser.apprise_obj, appriser.buffer, appriser._ignored_scripts
     appriser.apprise_obj, appriser.buffer = apprise.Apprise(asset=services.asset), []
+    appriser._ignored_scripts = set()
     if not is_inside_a_test:
         protect(_hand_to_pytest, level=0)
         os.environ[_TEST_RUN] = "1"
@@ -206,7 +221,7 @@ def pytest_addoption(pluginmanager: pytest.PytestPluginManager) -> None:
                 appriser.apprise_obj.clear()
                 return
             os.environ.pop(_TEST_RUN, None)  # a test may have cleared the environment
-        appriser.apprise_obj, appriser.buffer = services, waiting
+        appriser.apprise_obj, appriser.buffer, appriser._ignored_scripts = services, waiting, ignored
 
     config.add_cleanup(end_run)
 
