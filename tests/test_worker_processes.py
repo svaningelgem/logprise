@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
@@ -190,6 +191,16 @@ def test_a_forked_process_does_not_wait_for_an_alert_that_its_parent_is_sending(
     with appriser._flushing:  # by the flush thread, which does not survive a real fork
         appriser._restart_periodic_flush()
         assert not appriser._flushing.locked()
+
+
+def test_a_thread_of_a_forked_process_does_not_pass_for_the_one_that_was_sending() -> None:
+    """It can have the same id, and would not wait for its turn then."""
+    appriser = make_appriser()
+    appriser._flushing_thread = threading.get_ident()
+
+    appriser._restart_periodic_flush()
+
+    assert appriser._flushing_thread != threading.get_ident()
 
 
 def test_a_forked_process_only_restarts_a_flush_that_was_running() -> None:

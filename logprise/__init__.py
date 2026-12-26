@@ -343,7 +343,9 @@ class Appriser:
         self._pid: int = os.getpid()
         self._flush_thread: threading.Thread | None = None
         self._stop_event: threading.Event = threading.Event()
-        self._flushing: threading.Lock = threading.Lock()  # held while the flush thread sends an alert
+        self._flushing: threading.Lock = threading.Lock()  # held while an alert is sent that the exit has to wait for
+        self._flushing_thread: int = 0  # the one that holds it
+        self._has_crash: bool = False  # another thread has crashed meanwhile
         self._last_flush: float = 0  # or the start of the flush thread
         self._loading: threading.RLock = threading.RLock()  # held while apprise reads its config files
 
@@ -600,7 +602,8 @@ class Appriser:
 
     def _restart_periodic_flush(self) -> None:
         """Called in every forked process: threads do not survive a fork."""
-        self._flushing = threading.Lock()  # the flush thread of the parent may have been holding it
+        self._flushing = threading.Lock()  # a thread of the parent may have been holding it
+        self._flushing_thread = 0
         if not self._stop_event.is_set():
             self._start_periodic_flush()
 
@@ -691,7 +694,9 @@ class Appriser:
             if is_of_python and not is_shown_already:
                 original_excepthook(args)
 
-            self.send_notification()
+            self._has_crash = True
+            if not self._flushing.locked():  # else that thread sends it too. Its service may be waiting for this one.
+                self._send_in_turn()
 
         if not is_of_python:
             original_excepthook(args)
@@ -767,8 +772,7 @@ class Appriser:
                 break
             if self.buffer and time_left <= look_again:
                 has_error = self._has_error()
-                with self._flushing:
-                    self.send_notification()
+                self._send_in_turn()
                 self._last_flush = time.time()
                 if has_error and stop_event.wait(self._flush_interval):
                     break
@@ -808,7 +812,14 @@ class Appriser:
         """Every service, as often as the config files and the code list it."""
         # apprise reads its config files when they are first needed. Another thread sees no services until it is done.
         with self._loading:
-            return list(self.apprise_obj)
+            try:
+                return list(self.apprise_obj)
+            except BaseException:  # such as a stop signal: apprise would take what it has read by now for all there is
+                for entry in self.apprise_obj.services:
+                    for config in getattr(entry, "configs", [entry]):
+                        if isinstance(config, apprise.ConfigBase):
+                            config.clear_cache()
+                raise
 
     @property
     def _services(self) -> list[NotifyBase]:
@@ -864,11 +875,26 @@ class Appriser:
             without_console().opt(exception=crash).error(f"Uncaught exception: {type(crash).__name__}: {_text(crash)}")
 
     def _flush_at_exit(self) -> None:
-        """Send what is left, after the alert that the flush thread may be sending: the exit would cut that off."""
         self._log_missed_crash()
-        if self._flushing.acquire(timeout=_EXIT_TIMEOUT):
-            self._flushing.release()
-        self.send_notification()
+        self._send_in_turn()
+
+    def _send_in_turn(self) -> None:
+        """Send what is waiting, after the alert that another thread may be sending. The exit waits for both."""
+        if self._flushing_thread == get_ident():  # a signal handler has interrupted this very thread
+            self.send_notification()
+            return
+        is_locked = self._flushing.acquire(timeout=_EXIT_TIMEOUT)
+        if is_locked:
+            self._flushing_thread = get_ident()
+        self._has_crash = False
+        try:
+            self.send_notification()
+            if self._has_crash:  # once: the service itself can be what makes a thread crash every time
+                self.send_notification()
+        finally:
+            if is_locked:
+                self._flushing_thread = 0
+                self._flushing.release()
 
     @property
     def notification_level(self) -> int:
@@ -928,16 +954,26 @@ class Appriser:
         if isinstance(body_format, _UnsetType):
             body_format = self.body_format
 
-        if not self.buffer:
-            logger.trace("No logs to send")
-            return
-
         # Detach the batch before delivering. Records that arrive while a send is in flight (the flush
         # thread runs concurrently with the host, and a target's own error logging is intercepted
         # straight back here) then land in the fresh buffer instead of being wiped after the send.
         batch, self.buffer = self.buffer, []
-        batch = [message for message in batch if not _is_sent_by_parent(message)]
+        try:
+            self._deliver_batch(batch, title, notify_type, body_format)
+        finally:  # also after a stop signal or Ctrl+C, which has to end the program
+            self.buffer[:0] = batch  # ahead of whatever accumulated meanwhile
+
+    def _deliver_batch(
+        self,
+        batch: list[loguru.Message],
+        title: str,
+        notify_type: str | NotifyType,
+        body_format: str | NotifyFormat | None,
+    ) -> None:
+        """Send these messages to every service. Those that nobody has taken in the end are still in the list."""
+        batch[:] = [message for message in batch if not _is_sent_by_parent(message)]
         if not batch:
+            logger.trace("No logs to send")
             return
 
         if not self._listed_services:
@@ -946,6 +982,7 @@ class Appriser:
             # detached batch too -- services should have been configured by now,
             # and there is nowhere to deliver them, so keeping them only leaks memory.
             logger.trace("No notification services configured; discarding buffered logs")
+            batch.clear()
             return
 
         # Format the buffered logs into a single message. Some services fail on text that is not valid Unicode.
@@ -955,23 +992,21 @@ class Appriser:
         # bool, so one unreachable target would keep the buffer forever and re-send the whole backlog
         # to the healthy targets on every flush (#167). The batch is done as soon as any target took
         # it; a batch nobody could deliver goes back for the next attempt.
-        delivered = False
         token = _delivering.set(True)
         try:
             for service in self._services:
                 try:
-                    delivered = self._deliver(service, message, title, notify_type, body_format) or delivered
+                    if self._deliver(service, message, title, notify_type, body_format):
+                        batch.clear()
                 except Exception as e:
                     logger.warning(f"Failed to send notification: {e}")
-            if not delivered:
+            if batch:
                 logger.warning(
                     f"No notification target took the {len(batch)} buffered log record(s);"
                     " keeping them for the next flush"
                 )
-        finally:  # also after a stop signal or Ctrl+C, which has to end the program
+        finally:
             _delivering.reset(token)
-            if not delivered:
-                self.buffer[:0] = batch  # ahead of whatever accumulated meanwhile
 
     @staticmethod
     def _deliver(

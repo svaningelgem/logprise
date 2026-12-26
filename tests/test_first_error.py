@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -386,4 +386,64 @@ def test_the_exit_does_not_wait_forever(apprise_noop: tuple[Appriser, NoOpNotifi
     with appriser._flushing:
         appriser.cleanup()
 
+    assert len(noop.calls) == 1
+
+
+def test_the_exit_waits_for_the_alert_about_a_crashed_thread() -> None:
+    """The program can end while that is on its way, and a daemon thread ends with it."""
+    code = """
+def crash():
+    raise RuntimeError("no luck")
+
+
+threading.Thread(target=crash, daemon=True).start()
+sending.wait()
+"""
+    result = subprocess.run([sys.executable, "-c", f"{SCRIPT}\n{code}"], capture_output=True, text=True, check=True)
+
+    assert "RuntimeError: no luck" in result.stdout
+
+
+@pytest.fixture
+def busy_thread(apprise_noop: tuple[Appriser, NoOpNotifier]) -> Generator[threading.Timer, None, None]:
+    """Another thread that is sending an alert. It is done after a second."""
+    appriser, _ = apprise_noop
+    appriser.cleanup()  # the exit can do this more than once
+    is_sending, done = threading.Event(), threading.Event()
+
+    def send() -> None:
+        with appriser._flushing:
+            is_sending.set()
+            done.wait()
+
+    threading.Thread(target=send).start()
+    is_sending.wait()
+    timer = threading.Timer(1, done.set)
+    timer.start()
+    yield timer
+    timer.join()
+
+
+def test_the_exit_waits_for_another_thread(
+    apprise_noop: tuple[Appriser, NoOpNotifier], busy_thread: threading.Timer
+) -> None:
+    appriser, noop = apprise_noop
+    logger.error("boom")
+
+    appriser.cleanup()
+
+    assert not busy_thread.is_alive()
+    assert len(noop.calls) == 1
+
+
+def test_the_exit_does_not_wait_forever_for_another_thread(
+    apprise_noop: tuple[Appriser, NoOpNotifier], busy_thread: threading.Timer, mocker: MockerFixture
+) -> None:
+    appriser, noop = apprise_noop
+    mocker.patch("logprise._EXIT_TIMEOUT", 0.05)
+    logger.error("boom")
+
+    appriser.cleanup()
+
+    assert busy_thread.is_alive()
     assert len(noop.calls) == 1

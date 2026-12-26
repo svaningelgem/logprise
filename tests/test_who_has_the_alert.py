@@ -1,6 +1,7 @@
 """An alert is done as soon as somebody has it. It is kept for the next flush when nobody does."""
 
 import json
+import math
 import threading
 import time
 from collections import Counter
@@ -168,6 +169,67 @@ def test_threads_that_send_at_the_same_time_look_at_their_own_alert() -> None:
     thread.join(timeout=10)
 
     assert waiting(appriser) == ["second"]
+
+
+class Posts(NoOpNotifier):
+    """Posts from a thread of its own, and waits for that. The thread crashes as often as it is told to."""
+
+    def __init__(self, crashes: float) -> None:
+        super().__init__()
+        self.crashes = crashes
+
+    def send(self, body: str, title: str = "", **kwargs: Any) -> bool:
+        super().send(body, title)
+        self.crashes -= 1
+        if self.crashes < 0:
+            return True
+        logger.error("logged meanwhile")
+        thread = threading.Thread(target=lambda: 1 / 0)
+        thread.start()
+        thread.join()
+        return False
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_thread_can_crash_while_another_one_is_sending(mocker: MockerFixture) -> None:
+    """That one sends the crash as well, with all that came meanwhile. The two may even be waiting for each other."""
+    mocker.patch("logprise._EXIT_TIMEOUT", 5)
+    appriser, service = make_appriser(), Posts(crashes=1)
+    appriser.add(service)
+    logger.error("boom")
+
+    start = time.monotonic()
+    appriser.cleanup()
+
+    assert time.monotonic() - start < 2
+    assert len(service.calls) == 2
+    assert all(text in service.calls[1]["body"] for text in ("boom", "logged meanwhile", "ZeroDivisionError"))
+    assert not appriser.buffer
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_the_crash_of_a_thread_is_tried_once_when_the_service_is_down() -> None:
+    appriser, service = make_appriser(), Down()
+    appriser.add(service)
+
+    thread = threading.Thread(target=lambda: 1 / 0)
+    thread.start()
+    thread.join()
+
+    assert len(service.calls) == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_service_that_always_crashes_is_not_tried_without_end() -> None:
+    """Every attempt would cause the next one."""
+    appriser, service = make_appriser(), Posts(crashes=math.inf)
+    appriser.add(service)
+    logger.error("boom")
+
+    appriser._send_in_turn()
+
+    assert len(service.calls) == 2
+    assert waiting(appriser)[0] == "boom"
 
 
 def test_a_program_can_still_use_apprise_itself() -> None:
