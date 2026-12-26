@@ -32,11 +32,17 @@ _original_remove: Final[Callable[[loguru.Logger, int | None], None]] = type(logg
 protected: dict[Callable[[loguru.Message], None], tuple[int, int | str]] = {}
 
 
+def _add(to: loguru.Logger, sink: Callable[[loguru.Message], None], level: int | str) -> int:
+    # Without diagnose, which prints the values of variables in a traceback: this text goes out as an alert,
+    # and they may be passwords. The other options can be set in the environment, for the console.
+    return to.add(
+        sink, level=level, filter=None, catch=False, diagnose=False, colorize=False, serialize=False, enqueue=False
+    )
+
+
 def protect(sink: Callable[[loguru.Message], None], *, level: int | str = "DEBUG") -> None:
     """Add ``sink`` to loguru and keep it there across ``logger.remove()``."""
-    # Without diagnose, which prints the values of variables in a traceback: this text goes out as an alert,
-    # and they may be passwords.
-    protected[sink] = (logger.add(sink, catch=False, diagnose=False, level=level), level)
+    protected[sink] = (_add(logger, sink, level), level)
 
 
 def unprotect(sink: Callable[[loguru.Message], None]) -> None:
@@ -52,7 +58,7 @@ def _remove_keeping_protected(self: loguru.Logger, handler_id: int | None = None
     is_copy = getattr(self, "_core", None) is not getattr(logger, "_core", None)  # made by copy.deepcopy
     for sink, (current_id, level) in protected.items():
         if handler_id is None or (handler_id == current_id and not is_copy):
-            new_id = self.add(sink, catch=False, diagnose=False, level=level)
+            new_id = _add(self, sink, level)
             if not is_copy:
                 protected[sink] = (new_id, level)
 

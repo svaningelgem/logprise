@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import concurrent.futures.thread  # noqa: F401  # registers the pool's shutdown hook before ours, so ours runs first
 import contextlib
+import copy
 import functools
 import html
 import inspect
@@ -38,7 +39,7 @@ from logprise._sinks import comes_from_loguru, is_shown, patch_logger_remove, pr
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from typing import Any
 
     from apprise import AppriseAsset, AppriseConfig, ConfigBase, NotifyBase
@@ -65,8 +66,11 @@ _INTERCEPT_MARK: Final = "_intercepted_by_logprise"
 # Set while an alert is being delivered, also in the threads that apprise uses for it.
 _delivering: Final[ContextVar[bool]] = ContextVar("logprise_delivering", default=False)
 
-# Who has taken the alert that is being delivered, for a service that sends it to several recipients.
-_recipients: Final[ContextVar[list[object] | None]] = ContextVar("logprise_recipients", default=None)
+# Who has taken each part of the alert that is being delivered, for a service that sends it to several recipients.
+_parts: Final[ContextVar[dict[int, set[str]] | None]] = ContextVar("logprise_parts", default=None)
+
+# The same for the part that is being sent right now.
+_recipients: Final[ContextVar[set[str] | None]] = ContextVar("logprise_recipients", default=None)
 
 # An alert that a service refuses for its length is sent in parts, and keeps about this many times the limit.
 _MAX_PARTS: Final = 5
@@ -90,6 +94,18 @@ _SERVICE: Final = re.compile(r"([a-z0-9,_: \t-]*=)?\s*[a-z0-9]{1,32}://", re.IGN
 # apprise calls a service that has a time limit from a thread pool. That pool closes when the main script ends, and
 # a forked process gets a copy without threads, so nothing would arrive any more. Without a limit it calls directly.
 _asset: Final = partial(apprise.AppriseAsset, service_timeout=0)
+
+
+@contextlib.contextmanager
+def _without_time_limit(service: NotifyBase) -> Iterator[None]:
+    """The same for a service that the program has made itself. Another thread may be sending to it as well."""
+    original = vars(service.asset).get("_original", service.asset)
+    service.asset = copy.copy(original)
+    vars(service.asset).update(_service_timeout=0, _original=original)
+    try:
+        yield
+    finally:
+        service.asset = original
 
 
 def _read_config(path: str) -> dict[str, list[str]]:
@@ -185,11 +201,13 @@ def _tells_about(record: loguru.Record, crash: BaseException) -> bool:
 
 
 def _is_about_a_delivery(record: loguru.Record) -> bool:
-    """Whether this is what apprise or logprise has to say about the alert that is being delivered.
+    """Whether this is about the alert that is being delivered.
 
-    That must not become the next alert: its delivery is logged as well, and so on without end.
+    That must not become the next alert: its delivery is logged as well, and so on without end. An error that something
+    else logs meanwhile may well be about something else, such as a signal that arrives.
     """
-    return _delivering.get() and (record["name"] == __name__ or record["extra"].get("_stdlib_logger") == "apprise")
+    is_ours = record["name"] == __name__ or record["extra"].get("_stdlib_logger") == "apprise"
+    return _delivering.get() and (is_ours or record["level"].no < logging.ERROR)
 
 
 def _is_console_handler(handler: logging.Handler) -> bool:
@@ -524,21 +542,30 @@ class Appriser:
             raise
 
     def _setup_recipient_tracking(self) -> None:
-        """Note who takes an alert. apprise only says whether all recipients of a service did."""
-        original_method: Callable[..., None] = apprise.NotifyBase.mark_delivered
+        """Note who takes which part of an alert. apprise only says whether everybody has all of it."""
+        original_send: Callable[..., bool] | None = getattr(apprise.NotifyBase, "_timed_send", None)
+        original_mark: Callable[..., None] = apprise.NotifyBase.mark_delivered
 
-        # Check if already intercepted by our method
-        if hasattr(original_method, _INTERCEPT_MARK):
+        # Check if already intercepted by our method, or if a new apprise has no such private method
+        if original_send is None or hasattr(original_send, _INTERCEPT_MARK):
             return
 
-        @functools.wraps(original_method)
+        @functools.wraps(original_send)
+        def new_send(self: NotifyBase, **kwargs: object) -> bool:
+            parts = _parts.get()
+            if parts is not None:  # else the program itself uses apprise
+                _recipients.set(parts.setdefault(cast("int", kwargs.get("index", 0)), set()))
+            return original_send(self, **kwargs)
+
+        @functools.wraps(original_mark)
         def new_mark_delivered(self: NotifyBase, key: object, per_message: bool = False) -> None:
             recipients = _recipients.get()
             if recipients is not None and not per_message:  # per message: something on the side, such as an icon
-                recipients.append(key)
-            original_method(self, key, per_message)
+                recipients.add(repr(key))
+            original_mark(self, key, per_message)
 
-        setattr(new_mark_delivered, _INTERCEPT_MARK, True)
+        setattr(new_send, _INTERCEPT_MARK, True)
+        apprise.NotifyBase._timed_send = new_send  # type: ignore[method-assign]
         apprise.NotifyBase.mark_delivered = new_mark_delivered  # type: ignore[method-assign]
 
     def _setup_forked_processes(self) -> None:
@@ -759,8 +786,10 @@ class Appriser:
     @property
     def _services(self) -> list[NotifyBase]:
         """Every service once, however often the config files and the code list it."""
+        with self._loading:
+            services = list(self.apprise_obj.find())  # that also makes the ones from a template in apprise's own config
         unique: dict[object, NotifyBase] = {}
-        for service in self._listed_services:
+        for service in services:
             # Not url_id(): that is the same for two recipients on one account. A custom service may leave its
             # recipients out of url() as well, so only apprise's own services can be duplicates.
             is_apprises_own = type(service).__module__.startswith("apprise.plugins.")
@@ -887,8 +916,8 @@ class Appriser:
             logger.trace("No notification services configured; discarding buffered logs")
             return
 
-        # Format the buffered logs into a single message
-        message = "".join(batch).replace("\r", "")
+        # Format the buffered logs into a single message. Some services fail on text that is not valid Unicode.
+        message = "".join(batch).replace("\r", "").encode("utf-8", "backslashreplace").decode("utf-8")
 
         # Deliver to each target separately. Apprise.notify() collapses every target into a single
         # bool, so one unreachable target would keep the buffer forever and re-send the whole backlog
@@ -931,22 +960,25 @@ class Appriser:
             body, resolved_format = text, body_format
             if resolved_format is None:
                 body, resolved_format = f"<pre>{html.escape(text)}</pre>", NotifyFormat.HTML
-            recipients: list[object] = []
+            parts: dict[int, set[str]] = {}
             context = copy_context()
-            context.run(_recipients.set, recipients)
-            result = context.run(
-                apprise.Apprise(services=service).notify,
-                title=title,
-                notify_type=notify_type,
-                body=body,
-                body_format=resolved_format,
-            )
+            context.run(_parts.set, parts)
+            with _without_time_limit(service):
+                result = context.run(
+                    apprise.Apprise(services=service).notify,
+                    title=title,
+                    notify_type=notify_type,
+                    body=body,
+                    body_format=resolved_format,
+                )
             if service.optional:  # to apprise it is a success then, whatever happened
                 success = any(attempt for outcome in result.results for attempt in outcome.attempts)
             else:
                 success = bool(result)
-            # One of several recipients is enough. Otherwise it gets this alert again and again when another is gone.
-            return success or (len(service) > 1 and bool(recipients))
+            # One of several recipients is enough, if it has every part. Otherwise it gets this alert again and again
+            # when another is gone. A single one does not count here: some services also note the steps they take.
+            is_group = len(service) > service.retry + 1  # apprise counts every recipient once for each attempt
+            return success or (is_group and bool(parts) and bool(set.intersection(*parts.values())))
 
         if notify(message):
             return True

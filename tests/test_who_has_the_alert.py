@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from collections import Counter
 from typing import Any
 
@@ -176,3 +177,138 @@ def test_a_program_can_still_use_apprise_itself() -> None:
             return super().send(body, title)
 
     assert apprise.Apprise(services=Working()).notify(body="hello")
+
+
+class Chats(NoOpNotifier):
+    """A service that refuses a long message, with chats that each take these parts of it."""
+
+    body_maxlen = 1000
+    request_rate_per_sec = 0
+
+    def __init__(self, chats: dict[str, set[int]], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.chats = chats
+
+    def __len__(self) -> int:
+        return len(self.chats)
+
+    def send(self, body: str, title: str = "", *, index: int = 0, **kwargs: Any) -> bool:
+        super().send(body, title)
+        if len(body) > self.body_maxlen:
+            return False
+        for chat in self.chats:
+            if index in self.chats[chat]:
+                self.mark_delivered(chat)
+        return all(index in parts for parts in self.chats.values())
+
+
+ALL_PARTS = set(range(10))
+
+
+@pytest.mark.parametrize(
+    ("chats", "retry", "is_done"),
+    [
+        pytest.param({"a": {0}}, 1, False, id="one chat, with a part, also after a retry by apprise"),
+        pytest.param({"a": {0}, "b": {0}}, 0, False, id="two chats, with the same part"),
+        pytest.param({"a": {0}, "b": ALL_PARTS - {0}}, 0, False, id="two chats, with all parts between them"),
+        pytest.param({"a": {0}, "b": ALL_PARTS}, 0, True, id="two chats, one with all parts"),
+        pytest.param({"a": {0}, "b": ALL_PARTS}, 1, True, id="two chats, one with all parts, after a retry"),
+    ],
+)
+def test_somebody_has_to_have_all_of_it(chats: dict[str, set[int]], retry: int, is_done: bool) -> None:
+    appriser = make_appriser()
+    service = Chats(chats, retry=retry)
+    appriser.add(service)
+    for _ in range(30):
+        logger.error("boom")
+
+    appriser.send_notification()
+
+    assert len(service.calls) > 2  # in parts
+    assert waiting(appriser) == ([] if is_done else ["boom"] * 30)
+
+
+def test_an_apprise_that_works_differently_inside_does_no_harm(mocker: MockerFixture) -> None:
+    """Whether a part has arrived is only known from a private method."""
+    mocker.patch.object(apprise.NotifyBase, "_timed_send", None)
+
+    make_appriser()
+
+    assert apprise.NotifyBase._timed_send is None
+
+
+def test_what_nobody_has_stays_in_front_of_what_is_logged_meanwhile() -> None:
+    class Talkative(Down):
+        def send(self, body: str, title: str = "", **kwargs: Any) -> bool:
+            logger.error("meanwhile")
+            return super().send(body, title)
+
+    appriser = make_appriser()
+    appriser.add(Talkative())
+    logger.error("first")
+
+    appriser.send_notification()
+
+    assert waiting(appriser) == ["first", "meanwhile"]
+
+
+@pytest.mark.parametrize("retry", [0, 1], ids=["plain", "with a retry by apprise"])
+def test_a_step_on_the_way_does_not_count(retry: int) -> None:
+    """Some services note what they have done already in the same way as who has the message."""
+
+    class StepByStep(NoOpNotifier):
+        def send(self, body: str, title: str = "", **kwargs: Any) -> bool:
+            self.mark_delivered("first half")
+            return False
+
+    appriser = make_appriser()
+    appriser.add(StepByStep(retry=retry))
+    logger.error("boom")
+
+    appriser.send_notification()
+
+    assert waiting(appriser) == ["boom"]
+
+
+def test_a_service_keeps_its_settings_when_two_threads_send_at_the_same_time() -> None:
+    both_are_sending, is_done = threading.Barrier(2, timeout=10), threading.Event()
+    service = NoOpNotifier(asset=apprise.AppriseAsset())
+    asset = service.asset
+
+    def send(**kwargs: Any) -> bool:
+        both_are_sending.wait()
+        return threading.current_thread() is not threading.main_thread() or is_done.wait(timeout=10)
+
+    def send_alert() -> None:
+        appriser.send_notification()
+        is_done.set()
+
+    service.send = send
+    appriser = make_appriser()
+    appriser.add(service)
+    logger.error("first")
+    thread = threading.Thread(target=send_alert)
+    thread.start()
+    while appriser.buffer:  # it has not begun yet
+        time.sleep(0.01)
+    logger.error("second")
+    appriser.send_notification()
+    thread.join(timeout=10)
+
+    assert service.asset is asset
+
+
+def test_a_service_that_a_program_made_itself_keeps_its_settings() -> None:
+    service = NoOpNotifier(asset=apprise.AppriseAsset(app_id="Shop"))
+    asset, settings = service.asset, {**vars(service.asset)}
+    seen: list[str] = []
+    service.send = lambda **kwargs: seen.append(service.app_id) or True
+    appriser = make_appriser()
+    appriser.add(service)
+    logger.error("boom")
+
+    appriser.send_notification()
+
+    assert seen == ["Shop"]
+    assert service.asset is asset
+    assert vars(asset) == settings

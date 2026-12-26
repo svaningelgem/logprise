@@ -105,3 +105,32 @@ def test_a_late_error_of_an_ignored_script_stays_ignored(tmp_path: Path, args: l
     (tmp_path / "scratch/probe.py").write_text(SCRIPT + code)
 
     assert run(tmp_path, args, stdin=SCRIPT + code, ignore="<stdin>\n~/scratch/") == set()
+
+
+MADE_BY_THE_PROGRAM = """
+import apprise
+
+appriser.add(apprise.Apprise.instantiate("printer://object"))
+appriser.add(apprise.AppriseConfig("own.conf"))
+"""
+
+
+@pytest.mark.parametrize(
+    ("code", "error"),
+    [
+        pytest.param(AFTER_THE_SCRIPT, "late thread", id="after the script has ended"),
+        pytest.param(
+            IN_A_FORKED_WORKER,
+            "late worker",
+            id="in a forked worker",
+            marks=pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork"),
+        ),
+    ],
+)
+def test_a_late_error_reaches_the_services_that_a_program_made_itself(tmp_path: Path, code: str, error: str) -> None:
+    """Those have a time limit, for which apprise calls them from a pool of threads that is gone by then."""
+    (tmp_path / "own.conf").write_text("printer://own\n")
+
+    received = run(tmp_path, ["-c", SCRIPT + MADE_BY_THE_PROGRAM + code])
+
+    assert {f"printer://object {error}", f"printer://own {error}"} <= received

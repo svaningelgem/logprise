@@ -94,3 +94,14 @@ def test_unprotecting_a_sink_twice_is_a_no_op():
 
     assert second.accumulate_log not in protected
     assert _accumulator_handler_ids() == _accumulator_handler_ids()  # and loguru is left consistent
+
+
+def test_a_sink_that_is_not_protected_any_more_gets_nothing():
+    second = make_appriser()
+
+    unprotect(second.accumulate_log)
+    logger.error("boom")
+    logger.remove()
+    logger.error("boom")
+
+    assert not second.buffer
