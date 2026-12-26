@@ -20,6 +20,8 @@ import logging
 import os
 import re
 import sys
+import threading
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -27,7 +29,7 @@ import apprise
 import pytest
 
 from logprise import _TEST_RUN, appriser, logger
-from logprise._sinks import protect, protected, unprotect
+from logprise._sinks import comes_from_loguru, protect, protected, unprotect
 
 
 if TYPE_CHECKING:
@@ -83,6 +85,11 @@ def _is_pytests_own(handler: logging.Handler) -> bool:
     return any(cls.__module__ == "_pytest.logging" for cls in type(handler).__mro__)
 
 
+def _only_collects(handler: logging.Handler) -> bool:
+    """One of pytest, or the one with which unittest's ``assertLogs`` replaces them for a while."""
+    return _is_pytests_own(handler) or type(handler).__module__ == "unittest._log"
+
+
 def _pytest_has_it(logger_name: str) -> bool:
     """Whether pytest gets a ``logging`` record from this logger by itself."""
     # It may also put its handlers on the loggers that do not propagate.
@@ -97,26 +104,73 @@ def _is_in_loguru(handler: logging.Handler) -> bool:
     return False
 
 
-def _is_no_repeat(record: logging.LogRecord) -> bool:
-    """Reject a ``logging`` record that pytest has, when that same fixture brings it back from loguru."""
-    extra = getattr(record, "extra", None)
-    stdlib_logger = extra.get("_stdlib_logger") if isinstance(extra, dict) else None
-    return stdlib_logger is None or not _pytest_has_it(stdlib_logger)
+class _Notes(threading.local):
+    """Which handlers have the last messages of this thread.
+
+    What loguru knows about a message, the ``extra``, is the very same object in everything that is made of it. It is
+    not kept here, as a test may look whether something in there is gone. The next message can get its place in memory
+    then, so every one is noted: the last note with that place is always about the message at hand.
+    """
+
+    def __init__(self) -> None:
+        self.last: deque[tuple[int, str, set[int]]] = deque(maxlen=20)  # the place, the text, and the handlers' ids
+
+
+_notes: Final = _Notes()
+
+
+class _NoRepeats(logging.Filter):
+    """Rejects what a handler has already, when a fixture from loguru's documentation brings it once more."""
+
+    def __init__(self, handler: logging.Handler) -> None:
+        super().__init__()
+        self._handler = id(handler)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not comes_from_loguru(record):
+            return True
+        extra, text = vars(record)["extra"], record.getMessage()
+        stdlib_logger = extra.get("_stdlib_logger")
+        if stdlib_logger and _pytest_has_it(stdlib_logger):
+            return False
+        for place, first, handlers in reversed(_notes.last):
+            if place == id(extra):
+                # A text can also have more in it, but the traceback does not count.
+                return self._handler not in handlers or (text != first and not text.startswith(f"{first}\n"))
+        return True
+
+
+def _is_wanted(module: str, levelno: int) -> bool:
+    """Whether the logger that is named after this module, or the nearest one above it, takes a record of this level.
+
+    Without making that logger: dictConfig and fileConfig would disable it, and the program may want to use it.
+    """
+    root = logging.getLogger()
+    while module and not isinstance(root.manager.loggerDict.get(module), logging.Logger):
+        module = module.rpartition(".")[0]
+    return levelno >= logging.getLogger(module).getEffectiveLevel() and levelno > root.manager.disable
 
 
 def _hand_to_pytest(message: loguru.Message) -> None:
     """Session-wide loguru sink feeding pytest's capture handlers on the root logger."""
-    record = message.record
+    record, has_it = message.record, set[int]()
+    _notes.last.append((id(record["extra"]), record["message"], has_it))
+    # This sink gets every message before those that the project adds, so the filter is there in time.
+    handlers = list(filter(_only_collects, logging.getLogger().handlers))
+    for handler in handlers:
+        if not any(isinstance(added, _NoRepeats) for added in handler.filters):
+            handler.addFilter(_NoRepeats(handler))
+
     stdlib_logger = record["extra"].get("_stdlib_logger")
     if stdlib_logger is not None and _pytest_has_it(stdlib_logger):
         return
 
-    root = logging.getLogger()
-    if not root.isEnabledFor(record["level"].no):
-        return
     log_record = _to_log_record(record)
-    for handler in root.handlers:
-        if _is_pytests_own(handler) and handler.level <= log_record.levelno and not _is_in_loguru(handler):
+    if not _is_wanted(log_record.name if stdlib_logger is None else "", log_record.levelno):
+        return
+    for handler in handlers:
+        if handler.level <= log_record.levelno and not _is_in_loguru(handler):
+            has_it.add(id(handler))
             handler.handle(log_record)
 
 
@@ -155,11 +209,6 @@ def pytest_addoption(pluginmanager: pytest.PytestPluginManager) -> None:
         appriser.apprise_obj, appriser.buffer = services, waiting
 
     config.add_cleanup(end_run)
-
-
-def pytest_runtest_setup() -> None:
-    for handler in filter(_is_pytests_own, logging.getLogger().handlers):
-        handler.addFilter(_is_no_repeat)
 
 
 @pytest.fixture(autouse=True)

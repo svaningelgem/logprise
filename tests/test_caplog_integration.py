@@ -5,7 +5,11 @@ These tests verify that logprise logs show up in pytest's caplog fixture.
 
 from __future__ import annotations
 
+import gc
 import logging
+import threading
+import unittest
+import weakref
 
 import pytest
 
@@ -256,3 +260,278 @@ def test_a_project_can_forward_logging_to_loguru_itself(caplog):
         logging.getLogger().removeHandler(handler)
 
     assert caplog.messages == ["from loguru"]
+
+
+def test_unittest_sees_the_records_as_well():
+    """assertLogs puts a handler of its own on the root logger, instead of those of pytest."""
+    case = unittest.TestCase()
+
+    with case.assertLogs(level="ERROR") as logs:
+        logger.warning("below the level")
+        logger.error("from loguru")
+        logging.getLogger("myapp").error("from logging")
+
+    assert [record.getMessage() for record in logs.records] == ["from loguru", "from logging"]
+
+
+def test_unittest_notices_a_record_that_should_not_be_there():
+    with pytest.raises(AssertionError, match="Unexpected logs found"), unittest.TestCase().assertNoLogs(level="ERROR"):
+        logger.error("from loguru")
+
+
+def test_a_logger_that_unittest_looks_at_is_still_in_caplog(caplog):
+    """assertLogs stops it from propagating meanwhile."""
+    with unittest.TestCase().assertLogs("myapp"):
+        logging.getLogger("myapp").error("from logging")
+
+    assert caplog.messages == ["from logging"]
+
+
+def test_a_run_inside_a_test_sees_a_record_once(tmp_path, caplog):
+    """That is how plugins for pytest are tested. The run around it goes on afterwards."""
+    (tmp_path / "test_run_inside_a_test.py").write_text(
+        "from logprise import logger\n\n\n"
+        "def test_it(caplog):\n"
+        "    logger.warning('inside')\n"
+        "    assert caplog.messages == ['inside']\n"
+    )
+
+    sinks = len(logger._core.handlers)
+
+    assert pytest.main([str(tmp_path), "-q", "-p", "no:cacheprovider"]) == 0
+
+    assert len(logger._core.handlers) == sinks
+    caplog.clear()
+    logger.remove()
+    logger.warning("outside")
+    assert caplog.messages == ["outside"]
+
+
+@pytest.mark.parametrize(
+    ("name", "messages"),
+    [
+        ("shop.orders", ["shop.orders"]),
+        ("shop", ["shop.orders", "shop.payments"]),
+        (None, ["shop.orders", "shop.payments", "stock"]),
+    ],
+)
+def test_the_level_of_a_logger_applies_to_loguru_as_well(caplog, name, messages):
+    """A loguru record belongs to the logger that is named after its module, as it would with logging."""
+    with caplog.at_level(logging.DEBUG, logger=name):
+        for module in ("shop.orders", "shop.payments", "stock"):
+            logger.patch(lambda record, module=module: record.update(name=module)).debug(module)
+
+    assert caplog.messages == messages
+
+
+def test_the_level_of_a_logger_that_does_not_propagate_changes_nothing(caplog, monkeypatch):
+    """pytest would not have its record, and the root logger does not want it."""
+    log = logging.getLogger("test.just.cut.off.with.level")
+    monkeypatch.setattr(log, "propagate", False)
+
+    with caplog.at_level(logging.DEBUG, logger=log.name):
+        log.debug("x")
+
+    assert caplog.messages == []
+
+
+@pytest.fixture
+def propagate_handler():
+    class PropagateHandler(logging.Handler):
+        def emit(self, record):
+            if logging.getLogger(record.name).isEnabledFor(record.levelno):
+                logging.getLogger(record.name).handle(record)
+
+    return PropagateHandler()
+
+
+@pytest.fixture
+def propagating(propagate_handler):
+    """The ``propagate_logs`` fixture from loguru's documentation, which a project may have already."""
+    logger.remove()
+    logger.add(propagate_handler, format="{message}")
+
+
+@pytest.mark.usefixtures("propagating")
+def test_the_other_fixture_from_loguru_sees_a_record_once(caplog):
+    with caplog.at_level(logging.INFO):
+        logger.info("from loguru")
+        logging.getLogger("myapp").info("from logging")
+        cut_off.info("cut off")
+        logger.info("from loguru")
+
+    assert caplog.messages == ["from loguru", "from logging", "cut off", "from loguru"]
+    assert len(caplog.handler.filters) == 1, "every message makes it slower"
+
+
+@pytest.mark.usefixtures("propagating")
+def test_unittest_sees_a_record_once_as_well():
+    with unittest.TestCase().assertLogs(level="ERROR") as logs:
+        logging.getLogger("myapp").error("from logging")
+        logger.error("from loguru")
+
+    assert [record.getMessage() for record in logs.records] == ["from logging", "from loguru"]
+
+
+@pytest.mark.usefixtures("propagating")
+def test_an_exception_is_captured_once_as_well(caplog):
+    try:
+        raise ValueError("no luck")
+    except ValueError:
+        logger.exception("failed")
+
+    assert caplog.messages == ["failed"]
+
+
+def test_a_fixture_can_have_more_in_its_text(caplog, propagate_handler):
+    """The one from the documentation of loguru 0.5 does, and a test may look for that."""
+    logger.add(propagate_handler, format="{message} {extra}")
+
+    logger.bind(customer=7).error("Payment failed")
+
+    assert caplog.messages == ["Payment failed", "Payment failed {'customer': 7}"]
+
+
+def test_that_fixture_can_have_more_in_its_text_as_well(caplog):
+    """Then the test wants to see just that."""
+    handler_id = logger.add(caplog.handler, format="{message} {extra}")
+    try:
+        logger.bind(customer=7).error("Payment failed")
+    finally:
+        logger.remove(handler_id)
+
+    assert caplog.messages == ["Payment failed {'customer': 7}"]
+
+
+def test_messages_can_share_what_goes_along_with_them(caplog):
+    """A program can give loguru the same dict each time. Two that are not the same can also have the same place."""
+
+    class PropagateHandler(logging.Handler):  # from the README of loguru, which looks at no level
+        def emit(self, record):
+            logging.getLogger(record.name).handle(record)
+
+    shared = {}
+    sharing = logger.patch(lambda record: record.update(extra=shared))
+    logger.add(PropagateHandler(), format="{message}")
+
+    sharing.warning("twice")
+    sharing.warning("twice")
+    logging.getLogger("myapp").warning("twice", extra={"extra": shared})
+    sharing.debug("twice")  # only comes from that handler
+
+    assert caplog.messages == ["twice"] * 4
+
+
+def test_the_handler_of_caplog_can_be_on_another_logger(caplog, propagate_handler, monkeypatch):
+    """A project puts it there when it configures logging in the middle of a test. Nothing may get lost."""
+    shared = {}  # as in the test before this one
+    sharing = logger.patch(lambda record: record.update(extra=shared, name="shop"))
+    logger.add(propagate_handler, format="{message}")
+
+    sharing.warning("twice")
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    monkeypatch.setattr(logging.getLogger("shop"), "handlers", [caplog.handler])
+    sharing.warning("twice")
+
+    assert caplog.messages == ["twice", "twice"]
+
+
+def test_many_threads_can_log_meanwhile(caplog, propagate_handler):
+    def log_in_a_thread(message):
+        thread = threading.Thread(target=lambda: [logger.warning("other") for _ in range(30)])
+        thread.start()
+        thread.join()
+
+    logger.add(log_in_a_thread, filter=lambda record: record["message"] == "first")
+    logger.add(propagate_handler, format="{message}")
+
+    logger.warning("first")
+
+    assert caplog.messages == ["first", *["other"] * 30]
+
+
+def test_a_message_can_come_while_another_is_on_its_way(caplog, propagate_handler):
+    logger.add(lambda _: logger.warning("inner"), filter=lambda record: record["message"] == "outer")
+    logger.add(propagate_handler, format="{message}")
+
+    logger.warning("outer")
+
+    assert caplog.messages == ["outer", "inner"]
+
+
+def test_records_of_logging_can_share_their_extra(caplog):
+    """That is no sign of loguru, even if it has the same name."""
+    shared = {"extra": {"order": 7}}
+
+    logging.getLogger("myapp").error("failed", extra=shared)
+    logging.getLogger("myapp").error("failed", extra=shared)
+
+    assert caplog.messages == ["failed", "failed"]
+
+
+def test_an_object_that_goes_along_with_a_message_is_not_kept(caplog):
+    """A test can look whether something is gone afterwards."""
+
+    class Session:
+        pass
+
+    session = Session()
+    still_there = weakref.ref(session)
+
+    logger.bind(session=session).warning("closed")
+    del session
+    gc.collect()
+
+    assert caplog.messages == ["closed"]
+    assert still_there() is None
+
+
+def test_a_module_that_uses_loguru_does_not_get_a_logger(caplog):
+    """dictConfig and fileConfig would disable that, if a project configures logging after its first message."""
+    logger.patch(lambda record: record.update(name="shop.without.logger")).warning("from loguru")
+
+    assert caplog.messages == ["from loguru"]
+    assert "shop.without.logger" not in logging.getLogger().manager.loggerDict
+
+
+def test_a_logger_that_is_disabled_changes_nothing_for_loguru(caplog, monkeypatch):
+    log = logging.getLogger("shop.disabled")
+    monkeypatch.setattr(log, "disabled", True)
+
+    logger.patch(lambda record: record.update(name=log.name)).warning("from loguru")
+
+    assert caplog.messages == ["from loguru"]
+
+
+def test_a_level_that_is_disabled_everywhere_is_not_captured(caplog):
+    logging.disable(logging.ERROR)
+    try:
+        logger.error("an error")
+        logger.critical("something worse")
+    finally:
+        logging.disable(logging.NOTSET)
+
+    assert caplog.messages == ["something worse"]
+
+
+def test_a_record_has_what_loguru_knows_about_it(caplog):
+    """The name of a level that logging does not have, and the exception."""
+    with caplog.at_level(1):
+        logger.trace("detail")
+        logger.remove()  # the plugin's sink comes back with the same level
+        logger.trace("detail")
+        logger.success("done")
+        try:
+            raise ValueError("no luck")
+        except ValueError:
+            logger.exception("failed")
+
+    assert [record.levelname for record in caplog.records] == ["TRACE", "TRACE", "SUCCESS", "ERROR"]
+    assert caplog.records[-1].exc_info[0] is ValueError
+
+
+def test_only_what_the_root_logger_wants_is_captured(caplog):
+    logger.info("not by default")
+    logger.warning("this is")
+
+    assert caplog.messages == ["this is"]
