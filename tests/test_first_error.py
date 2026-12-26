@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -136,6 +136,108 @@ def test_only_an_error_is_sent_early(clock: Clock, inbox: Inbox) -> None:
     )
 
     assert inbox.alerts == {70.5: ["started", "halfway"], 321: ["started", "broken"]}
+
+
+def test_an_alert_without_an_error_does_not_hold_up_the_first_error(clock: Clock, inbox: Inbox) -> None:
+    appriser = make_appriser(apprise_trigger_level="INFO")
+    appriser.add(inbox)
+
+    run(
+        appriser,
+        clock,
+        {
+            10.5: lambda: clock.log("backup completed", "INFO"),
+            75: "broken",
+            80: "still broken",
+            90: lambda: clock.log("backup completed", "INFO"),
+        },
+    )
+
+    assert inbox.alerts == {70.5: ["backup completed"], 76: ["broken"], 136: ["still broken", "backup completed"]}
+
+
+def test_a_service_that_is_down_is_tried_once_an_hour(clock: Clock, inbox: Inbox) -> None:
+    """Whatever is waiting for it."""
+    attempts: list[float] = []
+
+    class Down(Inbox):
+        def send(self, body: str, title: str = "", **kwargs: Any) -> bool:
+            attempts.append(self.clock.minute)
+            return False
+
+    appriser = make_appriser(apprise_trigger_level="INFO")
+    appriser.add(Down(clock))
+
+    run(appriser, clock, {10.5: lambda: clock.log("backup completed", "INFO"), 160.5: "broken"})
+
+    assert attempts[:5] == [70.5, 130.5, 161.5, 221.5, 281.5]
+
+
+def test_a_clock_that_is_set_back_does_not_delay_anything_else_either(clock: Clock, inbox: Inbox) -> None:
+    appriser = make_appriser(apprise_trigger_level="INFO")
+    appriser.add(inbox)
+
+    run(
+        appriser,
+        clock,
+        {
+            10.5: lambda: clock.log("started", "INFO"),
+            80: lambda: setattr(clock, "set_back", 60),
+            85: lambda: clock.log("halfway", "INFO"),
+        },
+    )
+
+    assert inbox.alerts == {70.5: ["started"], 145: ["halfway"]}
+
+
+def test_an_error_that_a_program_chooses_itself_is_sent_early_as_well(clock: Clock, inbox: Inbox) -> None:
+    """With a sink of its own that puts it into the buffer."""
+    appriser = make_appriser(apprise_trigger_level=1000)
+    appriser.add(inbox)
+    logger.add(appriser.buffer.append, level="ERROR")
+
+    run(appriser, clock, {10.5: "a"})
+
+    assert inbox.alerts == {11.5: ["a"]}
+
+
+def test_an_error_of_another_process_is_sent_early_as_well(clock: Clock, inbox: Inbox) -> None:
+    """In loguru's documentation, one process gets the records of all others and logs them as they are."""
+    appriser = make_appriser()
+    appriser.add(inbox)
+
+    def log_for_another_process() -> None:
+        now = datetime.fromtimestamp(clock.time(), tz=timezone.utc)
+        process = logger.patch(lambda record: setattr(record["process"], "id", 0))
+        process.patch(lambda record: record.update(time=now)).error("a")
+
+    run(appriser, clock, {10.5: log_for_another_process})
+
+    assert inbox.alerts == {11.5: ["a"]}
+
+
+def test_a_program_can_change_the_times_as_often_as_it_likes(apprise_noop: tuple[Appriser, NoOpNotifier]) -> None:
+    """Another thread takes over each time, and must not begin to wait all over again."""
+    appriser, noop = apprise_noop
+    appriser.notification_level = "INFO"
+    appriser.flush_interval = 0.5
+    logger.info("still running")
+
+    give_up = time.monotonic() + 5
+    while not noop.calls and time.monotonic() < give_up:
+        time.sleep(0.1)
+        appriser.flush_interval = 1.01 - appriser.flush_interval
+
+    assert len(noop.calls) == 1
+
+
+def test_what_a_program_adds_to_the_buffer_itself_is_sent_too(clock: Clock, inbox: Inbox) -> None:
+    appriser = make_appriser()
+    appriser.add(inbox)
+
+    run(appriser, clock, {10.5: lambda: appriser.buffer.append(" - by hand\n"), 200: "a"})
+
+    assert inbox.alerts == {60: ["by hand"], 201: ["a"]}
 
 
 @pytest.mark.parametrize(
@@ -284,4 +386,64 @@ def test_the_exit_does_not_wait_forever(apprise_noop: tuple[Appriser, NoOpNotifi
     with appriser._flushing:
         appriser.cleanup()
 
+    assert len(noop.calls) == 1
+
+
+def test_the_exit_waits_for_the_alert_about_a_crashed_thread() -> None:
+    """The program can end while that is on its way, and a daemon thread ends with it."""
+    code = """
+def crash():
+    raise RuntimeError("no luck")
+
+
+threading.Thread(target=crash, daemon=True).start()
+sending.wait()
+"""
+    result = subprocess.run([sys.executable, "-c", f"{SCRIPT}\n{code}"], capture_output=True, text=True, check=True)
+
+    assert "RuntimeError: no luck" in result.stdout
+
+
+@pytest.fixture
+def busy_thread(apprise_noop: tuple[Appriser, NoOpNotifier]) -> Generator[threading.Timer, None, None]:
+    """Another thread that is sending an alert. It is done after a second."""
+    appriser, _ = apprise_noop
+    appriser.cleanup()  # the exit can do this more than once
+    is_sending, done = threading.Event(), threading.Event()
+
+    def send() -> None:
+        with appriser._flushing:
+            is_sending.set()
+            done.wait()
+
+    threading.Thread(target=send).start()
+    is_sending.wait()
+    timer = threading.Timer(1, done.set)
+    timer.start()
+    yield timer
+    timer.join()
+
+
+def test_the_exit_waits_for_another_thread(
+    apprise_noop: tuple[Appriser, NoOpNotifier], busy_thread: threading.Timer
+) -> None:
+    appriser, noop = apprise_noop
+    logger.error("boom")
+
+    appriser.cleanup()
+
+    assert not busy_thread.is_alive()
+    assert len(noop.calls) == 1
+
+
+def test_the_exit_does_not_wait_forever_for_another_thread(
+    apprise_noop: tuple[Appriser, NoOpNotifier], busy_thread: threading.Timer, mocker: MockerFixture
+) -> None:
+    appriser, noop = apprise_noop
+    mocker.patch("logprise._EXIT_TIMEOUT", 0.05)
+    logger.error("boom")
+
+    appriser.cleanup()
+
+    assert busy_thread.is_alive()
     assert len(noop.calls) == 1

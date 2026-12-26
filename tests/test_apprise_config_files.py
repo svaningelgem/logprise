@@ -68,3 +68,22 @@ def test_a_path_out_of_reach_is_skipped(config: Path, mocker: MockerFixture) -> 
     finally:
         locked.chmod(0o700)
     assert not warnings
+
+
+def test_a_service_from_a_template_gets_the_alerts(
+    config: Path, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """apprise fills in the values when it sends something, so that they can be kept out of the file."""
+    config = config.with_suffix(".yml")
+    mocker.patch("apprise.cli.DEFAULT_CONFIG_PATHS", [str(config)])
+    config.write_text("template:\n  - host\n  - other\nurls:\n  - json://${host}\n  - json://${other}\n")
+    monkeypatch.setenv("APPRISE_TEMPLATE_HOST", "example.com")
+    sent = mocker.patch("apprise.plugins.custom_json.NotifyJSON.send", autospec=True, return_value=True)
+    appriser = make_appriser()
+
+    for text in ("boom", "bang"):
+        logger.error(text)
+        appriser.send_notification()
+
+    assert [call.args[0].host for call in sent.call_args_list] == ["example.com"] * 2  # the other one has no value
+    assert not appriser.buffer
