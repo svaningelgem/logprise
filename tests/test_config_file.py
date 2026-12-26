@@ -198,3 +198,16 @@ def test_no_password_reaches_the_log(
 
     assert logged in caplog.text
     assert "s3cret" not in caplog.text
+
+
+def test_windows_has_no_config_for_every_user(system_config: Path, warnings: list[str], mocker: MockerFixture) -> None:
+    """There, /etc is a folder on the current drive. Any user may create it, and would get the alerts of the others."""
+    system_config.write_text("[apprise]\njson://system\n")
+    appriser = Appriser()
+
+    mocker.patch("os.name", "nt")
+    appriser._load_logprise_config()
+    mocker.stopall()
+
+    assert hosts(appriser) == []
+    assert not warnings  # it was not even tried

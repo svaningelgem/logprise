@@ -430,6 +430,8 @@ class Appriser:
         # Without a config there is nothing to report. That includes a home this user may not enter: a service
         # that was started by root often keeps root's.
         for path in filter(os.path.exists, map(os.path.expanduser, _CONFIG_PATHS)):
+            if os.name == "nt" and not os.path.splitdrive(path)[0]:
+                continue  # /etc on the current drive: any user may create that, and would get the alerts of the others
             try:
                 sections |= _read_config(path)
             except (OSError, UnicodeDecodeError) as e:
