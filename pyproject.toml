@@ -98,7 +98,6 @@ exclude = [
 line-length = 120
 
 fix = true
-unsafe-fixes = true
 
 # Assume Python 3.10.
 target-version = "py310"
@@ -114,7 +113,6 @@ max-complexity = 10
 convention = "google"
 
 [tool.ruff.lint.isort]
-known-first-party = ["minecraft_log_watcher"]
 combine-as-imports = true
 lines-after-imports = 2
 
