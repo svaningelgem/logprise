@@ -73,6 +73,9 @@ _MAX_PARTS: Final = 5
 # How many seconds the end of the program waits for an alert that is still being sent.
 _EXIT_TIMEOUT: Final = 30
 
+# The plugin for pytest sets this in the environment, for the processes that a test starts.
+_TEST_RUN: Final = "LOGPRISE_TEST_RUN"
+
 # A section in a later file replaces the same section of an earlier one.
 _CONFIG_PATHS: Final = ("/etc/logprise.conf", "~/.logprise.conf")
 
@@ -107,6 +110,12 @@ def _read_config(path: str) -> dict[str, list[str]]:
 def _main_file() -> str:
     """The script this process runs, or ``<stdin>``; empty for ``-c`` and whenever Python does not know it."""
     return getattr(sys.modules["__main__"], "__file__", None) or ""
+
+
+def _is_worker_of_a_test() -> bool:
+    """Whether a test has started this process with ``multiprocessing``."""
+    is_starting = getattr(multiprocessing.process.current_process(), "_inheriting", False)  # it has no parent yet
+    return _TEST_RUN in os.environ and (is_starting or multiprocessing.process.parent_process() is not None)
 
 
 def _script_names(entry: str) -> set[str]:
@@ -326,6 +335,10 @@ class Appriser:
 
         self._load_default_config_paths()
         self._load_logprise_config()
+        if _is_worker_of_a_test():
+            self.apprise_obj.clear()  # the plugin for pytest can only do that in its own process
+        elif "logprise.pytest_plugin" not in sys.modules:
+            os.environ.pop(_TEST_RUN, None)  # a test has started this program, but the workers of that are its own
         self._setup_interception_handler()
         self._setup_sys_exception_hook()
         self._setup_threading_exception_hook()

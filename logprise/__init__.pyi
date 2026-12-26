@@ -15,6 +15,7 @@ _ServerSpec: TypeAlias = str | dict[str, Any] | apprise.NotifyBase | apprise.App
 class _UnsetType: ...
 
 _UNSET: _UnsetType
+_TEST_RUN: str
 
 class InterceptHandler(logging.Handler):
     LOGGING_FILENAMES: ClassVar[set[str]]

@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import TYPE_CHECKING, cast
+import os
+import re
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 import apprise
 import pytest
 
-from logprise import appriser, logger
-from logprise._sinks import protect, unprotect
+from logprise import _TEST_RUN, appriser, logger
+from logprise._sinks import protect, protected, unprotect
 
 
 if TYPE_CHECKING:
@@ -31,6 +35,13 @@ if TYPE_CHECKING:
     from logging import _SysExcInfoType
 
     import loguru
+
+
+# Programs that run tests and do nothing else: pytest itself, which is pytest-3 on Debian and pytest-script.py in
+# conda on Windows, and what PyCharm and VS Code start.
+_TEST_RUNNERS: Final = re.compile(
+    r"(pytest|py\.test)(-[\d.]+)?(\.exe|-script\.py)?|(_jb_pytest_runner|run_pytest_script)\.py", re.IGNORECASE
+)
 
 
 def _to_log_record(record: loguru.Record) -> logging.LogRecord:
@@ -109,22 +120,41 @@ def _hand_to_pytest(message: loguru.Message) -> None:
             handler.handle(log_record)
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    # The configured services are real ones, so no test run may reach them. After it they are needed again: a program
-    # can call pytest.main() and carry on.
-    services, appriser.apprise_obj = appriser.apprise_obj, apprise.Apprise(asset=appriser.apprise_obj.asset)
-
-    def give_back_services() -> None:
-        appriser.clear()
-        appriser.apprise_obj = services
-
-    config.add_cleanup(give_back_services)
-
-    protect(_hand_to_pytest, level=0)
+def _ends_with_the_run(config: pytest.Config) -> bool:
+    """Whether this process only runs tests, unlike a program that calls ``pytest.main()`` and carries on."""
+    if hasattr(config, "workerinput"):  # a worker of pytest-xdist
+        return True
+    program = Path(getattr(sys.modules["__main__"], "__file__", None) or "")
+    if program.name == "__main__.py":  # python -m pytest, and pytest.exe
+        program = program.parent
+    return _TEST_RUNNERS.fullmatch(program.name) is not None
 
 
-def pytest_unconfigure(config: pytest.Config) -> None:
-    unprotect(_hand_to_pytest)
+def pytest_addoption(pluginmanager: pytest.PytestPluginManager) -> None:
+    """Set the configured services aside: they are real ones, so no test run may reach them.
+
+    pytest calls this as soon as it has loaded the plugin, which is before any conftest. What the project logs when that
+    imports it belongs to the run, and a service that it adds stays.
+    """
+    config: pytest.Config = pluginmanager.getplugin("pytestconfig")
+    is_inside_a_test = _hand_to_pytest in protected  # which belongs to another run
+    services, waiting = appriser.apprise_obj, appriser.buffer
+    appriser.apprise_obj, appriser.buffer = apprise.Apprise(asset=services.asset), []
+    if not is_inside_a_test:
+        protect(_hand_to_pytest, level=0)
+        os.environ[_TEST_RUN] = "1"
+
+    def end_run() -> None:
+        if not is_inside_a_test:
+            unprotect(_hand_to_pytest)
+            if _ends_with_the_run(config):
+                # Whatever is logged from now on comes from threads and exit handlers that the tests left behind.
+                appriser.apprise_obj.clear()
+                return
+            os.environ.pop(_TEST_RUN, None)  # a test may have cleared the environment
+        appriser.apprise_obj, appriser.buffer = services, waiting
+
+    config.add_cleanup(end_run)
 
 
 def pytest_runtest_setup() -> None:
