@@ -203,6 +203,36 @@ def test_a_thread_of_a_forked_process_does_not_pass_for_the_one_that_was_sending
     assert appriser._flushing_thread != threading.get_ident()
 
 
+@needs_fork
+def test_a_signal_that_cuts_off_the_end_of_a_process_loses_nothing(tmp_path: Path) -> None:
+    """A program can turn it into an exit, as in the README, and it can come just before the errors are sent."""
+    code = """
+        import threading
+
+
+        def work():
+            logger.error("in the worker")
+            threading._register_atexit(sys.exit, 143)
+
+
+        worker = multiprocessing.get_context("fork").Process(target=work)
+        worker.start()
+        worker.join()
+        assert worker.exitcode, "one or the other, as it depends on the version of Python"
+        """
+
+    assert received(tmp_path, code) == ["in the worker"]
+
+
+def test_a_signal_is_not_ignored_without_a_word(mocker: MockerFixture) -> None:
+    """Python ignores what a function that it calls after a fork raises, but it does say so."""
+    appriser = make_appriser()
+    mocker.patch.object(appriser, "_start_periodic_flush", autospec=True, side_effect=SystemExit)
+
+    with pytest.raises(SystemExit):
+        appriser._restart_periodic_flush()
+
+
 def test_a_forked_process_only_restarts_a_flush_that_was_running() -> None:
     appriser = make_appriser()
     parents_thread, parents_stop_event = appriser._flush_thread, appriser._stop_event

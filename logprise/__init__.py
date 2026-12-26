@@ -35,6 +35,7 @@ from apprise.config.memory import ConfigMemory
 from apprise.utils.disk import path_decode
 from loguru import logger
 
+from logprise._pool import PoolWorker
 from logprise._sinks import comes_from_loguru, is_shown, patch_logger_remove, protect, without_console
 
 
@@ -348,6 +349,8 @@ class Appriser:
         self._has_crash: bool = False  # another thread has crashed meanwhile
         self._last_flush: float = 0  # or the start of the flush thread
         self._loading: threading.RLock = threading.RLock()  # held while apprise reads its config files
+        self._interruption: BaseException | None = None  # what stopped this process right after it was forked
+        self._pool_worker: PoolWorker | None = None  # if this process is one
 
         # Internal variables
         self._notification_level: int = loguru.logger.level("ERROR").no  # The default
@@ -538,11 +541,25 @@ class Appriser:
 
         @functools.wraps(original_method)
         def new_bootstrap(self: multiprocessing.process.BaseProcess, *args: object, **kwargs: object) -> int:
+            if appriser._interruption is not None:  # not raised here: this still has to clear what it inherited
+                self.run = appriser._raise_interruption  # type: ignore[method-assign]
             # This runs in the worker. A Pool passes on the errors of its tasks, and replaces a worker that dies: one
             # with a broken initializer would alert without end.
-            if getattr(getattr(self, "_target", None), "__module__", None) != "multiprocessing.pool":
+            target = getattr(self, "_target", None)
+            if getattr(target, "__module__", None) != "multiprocessing.pool":
                 self.run = partial(Appriser._run_worker, self.run)  # type: ignore[method-assign]
-            return original_method(self, *args, **kwargs)
+            elif getattr(target, "__name__", None) == "worker" and os.name != "nt":  # Windows stops it without a signal
+                appriser._pool_worker = PoolWorker(
+                    self,
+                    has_errors=appriser._has_something_to_send,
+                    send=appriser._send_in_turn,
+                    timeout=_EXIT_TIMEOUT,
+                )
+            try:
+                return original_method(self, *args, **kwargs)
+            except BaseException:  # a signal handler of the program has cut off the end, where the errors are sent
+                appriser._flush_at_exit()
+                raise
 
         setattr(new_bootstrap, _INTERCEPT_MARK, True)
         multiprocessing.process.BaseProcess._bootstrap = new_bootstrap  # type: ignore[attr-defined]
@@ -556,6 +573,12 @@ class Appriser:
             name = multiprocessing.process.current_process().name
             logger.opt(exception=True).error(f"Uncaught exception in process {name}: {type(e).__name__}: {_text(e)}")
             raise
+
+    def _raise_interruption(self) -> None:
+        raise cast("BaseException", self._interruption)
+
+    def _has_something_to_send(self) -> bool:
+        return bool(self.buffer) or self._flushing.locked()
 
     def _setup_recipient_tracking(self) -> None:
         """Note who takes which part of an alert. apprise only says whether everybody has all of it."""
@@ -604,8 +627,16 @@ class Appriser:
         """Called in every forked process: threads do not survive a fork."""
         self._flushing = threading.Lock()  # a thread of the parent may have been holding it
         self._flushing_thread = 0
-        if not self._stop_event.is_set():
+        self._interruption = None
+        if self._stop_event.is_set():
+            return
+        try:
             self._start_periodic_flush()
+        except RuntimeError:  # no more threads: the end of this process sends its errors as well
+            raise
+        except BaseException as e:  # from a signal handler; Python ignores it here, and this process would go on
+            self._interruption = e
+            raise
 
     _STDLIB_BACKPORTS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -876,7 +907,10 @@ class Appriser:
 
     def _flush_at_exit(self) -> None:
         self._log_missed_crash()
-        self._send_in_turn()
+        if self._pool_worker:
+            self._pool_worker.end()
+        else:
+            self._send_in_turn()
 
     def _send_in_turn(self) -> None:
         """Send what is waiting, after the alert that another thread may be sending. The exit waits for both."""
