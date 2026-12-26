@@ -1,12 +1,23 @@
 """Alerts from the workers of a ``multiprocessing.Pool``, which it stops as soon as the program has its results."""
 
+import multiprocessing
+import multiprocessing.pool
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+import threading
+from collections.abc import Generator
 from pathlib import Path
+from queue import Queue
 
 import pytest
+from apprise import Apprise
+from conftest import NoOpNotifier, make_appriser
+from pytest_mock import MockerFixture
+
+from logprise import appriser, logger
 
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Windows stops a process without a signal")
@@ -70,6 +81,60 @@ def test_the_errors_of_every_worker_arrive(tmp_path: Path, method: str, code: st
     code = f'if __name__ == "__main__":\n{textwrap.indent(code, "    ")}'
 
     assert received(tmp_path, method, code) == ["in task 0", "in task 1", "in task 2"]
+
+
+class Service(NoOpNotifier):
+    """The signal to end arrives while this one is sending."""
+
+    def send(self, *args: object, **kwargs: object) -> bool:
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        self.calls.append("alert")
+        return True
+
+
+@pytest.fixture
+def seen(mocker: MockerFixture) -> Generator[list[str], None, None]:
+    """What a worker does that runs in this very process, where it cannot really send a signal."""
+    service = Service()
+    seen = service.calls
+    mocker.patch("os.kill", autospec=True, side_effect=lambda pid, number: seen.append(signal.Signals(number).name))
+    mocker.patch.multiple(appriser, apprise_obj=Apprise([service]), buffer=[], _pool_worker=None)
+    mocker.patch("multiprocessing.process.BaseProcess._bootstrap", lambda self: self.run())
+    make_appriser()
+    handler, fd = signal.signal(signal.SIGTERM, signal.SIG_DFL), signal.set_wakeup_fd(-1)
+    try:
+        yield seen
+    finally:
+        signal.set_wakeup_fd(fd)
+        signal.signal(signal.SIGTERM, handler)
+
+
+def do_a_task() -> None:
+    tasks = Queue()
+    tasks.put((0, 0, logger.error, ["in a task"], {}))
+    tasks.put(None)
+    multiprocessing.Process(target=multiprocessing.pool.worker, args=(tasks, Queue()))._bootstrap()
+
+
+def test_a_signal_between_two_tasks_waits_for_the_alert(seen: list[str]) -> None:
+    do_a_task()
+    [thread] = [thread for thread in threading.enumerate() if thread.name == "logprise-pool"]
+
+    os.write(signal.set_wakeup_fd(-1), bytes([signal.SIGUSR1, signal.SIGTERM]))  # as Python does when they arrive
+    thread.join(timeout=10)
+
+    assert seen == ["alert", "SIGKILL"]
+
+
+def test_a_signal_at_the_end_waits_for_the_alert(seen: list[str]) -> None:
+    """The handler of the program gets it after that."""
+    signal.signal(signal.SIGTERM, print)
+    do_a_task()
+
+    appriser._flush_at_exit()
+
+    assert seen == ["alert", "SIGTERM"]
+    assert signal.getsignal(signal.SIGTERM) is print
 
 
 def test_a_worker_that_is_busy_is_stopped_at_once(tmp_path: Path) -> None:
@@ -597,8 +662,6 @@ def test_the_event_loop_of_a_worker_gets_the_other_signals(tmp_path: Path) -> No
             time.sleep(0.3)
             assert pool.apply(look, [0]) == ["SIGUSR1"]
         """
-
-    assert received(tmp_path, "fork", code) == ["in task 1"]
 
     assert received(tmp_path, "fork", code) == ["in task 1"]
 

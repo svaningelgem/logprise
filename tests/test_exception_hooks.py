@@ -394,7 +394,9 @@ fail()
         [sys.executable, "program.py"], cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30
     )
 
-    assert [line.split(" - ")[-1] for line in result.stderr.splitlines()] == ["Sorry", "this is"]
+    sorry, this_is = result.stderr.splitlines()
+    assert sorry == "Sorry"
+    assert "this is" in this_is  # in colour on some machines
     assert result.stdout.splitlines() == [CRASH]
     assert CRASH in (tmp_path / "app.log").read_text()
     assert CRASH in (tmp_path / "logging.log").read_text()

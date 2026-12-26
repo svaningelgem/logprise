@@ -12,7 +12,7 @@ import pytest
 from conftest import NoOpNotifier, make_appriser
 from pytest_mock import MockerFixture
 
-from logprise import Appriser, logger
+from logprise import Appriser, appriser as global_appriser, logger
 
 
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
@@ -233,6 +233,17 @@ def test_a_signal_is_not_ignored_without_a_word(mocker: MockerFixture) -> None:
         appriser._restart_periodic_flush()
 
 
+def test_a_forked_process_without_threads_goes_on(mocker: MockerFixture) -> None:
+    """Its end sends its errors as well."""
+    appriser = make_appriser()
+    mocker.patch.object(appriser, "_start_periodic_flush", autospec=True, side_effect=RuntimeError("no more threads"))
+
+    with pytest.raises(RuntimeError):  # which Python ignores here
+        appriser._restart_periodic_flush()
+
+    assert appriser._interruption is None
+
+
 def test_a_forked_process_only_restarts_a_flush_that_was_running() -> None:
     appriser = make_appriser()
     parents_thread, parents_stop_event = appriser._flush_thread, appriser._stop_event
@@ -274,6 +285,18 @@ def test_the_crash_of_a_worker_is_logged_once(worker: multiprocessing.Process, m
         worker._bootstrap()
 
     assert messages == ["Uncaught exception in process A: RuntimeError: no luck"]
+
+
+def test_a_worker_that_is_stopped_while_it_starts_does_not_run(
+    worker: multiprocessing.Process, messages: list[str], mocker: MockerFixture
+) -> None:
+    make_appriser()
+    mocker.patch.object(global_appriser, "_interruption", SystemExit(143))
+
+    with pytest.raises(SystemExit):
+        worker._bootstrap()
+
+    assert messages == []
 
 
 def test_a_worker_whose_exception_cannot_describe_itself_is_still_reported(

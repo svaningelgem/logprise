@@ -206,6 +206,17 @@ def test_the_fixture_from_loguru_sees_a_record_once(recipe, monkeypatch):
     assert recipe.messages == ["from loguru", "myapp", "test.cut.off", "test.just.cut.off"]
 
 
+def test_that_fixture_can_use_a_thread_of_its_own(caplog):
+    """Loguru's documentation says to do that when a test starts other processes."""
+    logger.add(caplog.handler, format="{message}", enqueue=True)
+
+    logger.warning("from loguru")
+    logging.getLogger("myapp").warning("from logging")
+    logger.complete()
+
+    assert sorted(caplog.messages) == ["from logging", "from loguru"]  # that thread can be the last
+
+
 def test_caplog_works_without_that_fixture_as_well(caplog):
     """In a test after one that used it."""
     with caplog.at_level(logging.INFO):
