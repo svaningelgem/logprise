@@ -9,18 +9,22 @@ took out.
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import functools
 import inspect
+import logging
+import sys
 from typing import TYPE_CHECKING, Final
 
 from loguru import logger
 
 
 if TYPE_CHECKING:
-    import logging
     from collections.abc import Callable
 
     import loguru
+    from loguru._handler import Handler
 
 _original_remove: Final[Callable[[loguru.Logger, int | None], None]] = type(logger).remove
 
@@ -61,6 +65,47 @@ def comes_from_loguru(record: logging.LogRecord) -> bool:
     while frame is not None and frame.f_globals.get("__name__") != "loguru._simple_sinks":
         frame = frame.f_back
     return frame is not None
+
+
+def _console_handlers() -> dict[int, Handler]:
+    """The handlers of loguru that write to the console, as far as can be told. All of this is private to loguru."""
+    ours = {handler_id for handler_id, _ in protected.values()}
+    found = {}
+    for handler_id, handler in logger._core.handlers.items():  # type: ignore[attr-defined]
+        sink = handler._sink
+        target = getattr(sink, "_handler", None)  # of logging
+        if handler_id in ours or type(sink).__name__ == "FileSink" or isinstance(target, logging.FileHandler):
+            continue
+        stream = getattr(target, "stream", None) or getattr(sink, "_stream", None)
+        # Anything without a stream, such as a function, may print what it gets.
+        if stream is None or handler._name in ("<stdout>", "<stderr>") or stream in (sys.stdout, sys.stderr):
+            found[handler_id] = handler
+    return found
+
+
+def _lets_pass(handler: Handler, record: loguru.Record) -> bool:
+    """Whether the filter of the program does. When that fails, loguru shows its error instead."""
+    accept = handler._filter
+    with contextlib.suppress(Exception):
+        return accept is None or bool(accept(record))
+    return False
+
+
+def is_shown(record: loguru.Record) -> bool:
+    """Whether loguru has shown this on the console."""
+    with contextlib.suppress(AttributeError):
+        handlers = [handler for handler in _console_handlers().values() if handler.levelno <= record["level"].no]
+        return any(_lets_pass(handler, record) for handler in handlers)
+    return True
+
+
+def without_console() -> loguru.Logger:
+    """The logger, for something that the console has shown already."""
+    with contextlib.suppress(AttributeError, TypeError):
+        core, console = copy.copy(logger._core), _console_handlers()  # type: ignore[attr-defined]
+        core.handlers = {number: handler for number, handler in core.handlers.items() if number not in console}
+        return type(logger)(core, *logger._options)  # type: ignore[attr-defined, call-arg]
+    return logger
 
 
 def patch_logger_remove() -> None:

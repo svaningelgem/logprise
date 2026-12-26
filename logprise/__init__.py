@@ -16,6 +16,7 @@ import sys
 import sysconfig
 import threading
 import time
+import traceback
 from contextvars import ContextVar, copy_context
 from functools import partial
 from logging import StreamHandler
@@ -32,7 +33,7 @@ from apprise.config.memory import ConfigMemory
 from apprise.utils.disk import path_decode
 from loguru import logger
 
-from logprise._sinks import comes_from_loguru, patch_logger_remove, protect
+from logprise._sinks import comes_from_loguru, is_shown, patch_logger_remove, protect, without_console
 
 
 if TYPE_CHECKING:
@@ -167,6 +168,22 @@ def _sender(record: dict[str, Any]) -> int:
     return cast("int", record["sent_by"] if "sent_by" in record else record["process"].id)
 
 
+def _has_ended_script(error: BaseException) -> bool:
+    """Whether this came all the way up through the main script. Test runners and debuggers leave others behind."""
+    frames = (frame for frame, _ in traceback.walk_tb(error.__traceback__))
+    top = next((frame for frame in frames if frame.f_globals.get("__name__") != "runpy"), None)  # python -m
+    return top is not None and top.f_globals.get("__name__") == "__main__" and top.f_code.co_name == "<module>"
+
+
+def _tells_about(record: loguru.Record, crash: BaseException) -> bool:
+    """Whether a hook of the program has logged what ended it, with the exception or just its text."""
+    error = record["exception"]
+    if error is not None and error.value is crash:
+        return True
+    is_in_hook = threading.current_thread() is threading.main_thread()  # where Python calls it
+    return is_in_hook and (_text(crash) or type(crash).__name__) in record["message"]
+
+
 def _is_about_a_delivery(record: loguru.Record) -> bool:
     """Whether this is what apprise or logprise has to say about the alert that is being delivered.
 
@@ -277,6 +294,7 @@ class InterceptHandler(logging.Handler):
 class Appriser:
     """A wrapper around Apprise to accumulate logs and send notifications."""
 
+    _logged_crash: ClassVar[BaseException | None] = None  # by our own hook, or by one of the program
     _original_excepthook: Callable[[type[BaseException], BaseException, types.TracebackType | None], None] | None = None
     _original_threading_excepthook: Callable[[threading.ExceptHookArgs], object] | None = None
 
@@ -586,6 +604,15 @@ class Appriser:
 
         return False
 
+    @staticmethod
+    def _log_crash(
+        text: str, exception: tuple[type[BaseException], BaseException | None, types.TracebackType | None]
+    ) -> bool:
+        """Log what has ended the program or a thread. Returns whether the console shows it."""
+        records: list[loguru.Record] = []
+        logger.patch(records.append).opt(exception=exception).error(text)
+        return any(map(is_shown, records))
+
     def _handle_uncaught_sys_exception(
         self,
         exc_type: type[BaseException],
@@ -594,13 +621,13 @@ class Appriser:
         original_excepthook: Callable[[type[BaseException], BaseException, types.TracebackType | None], None],
     ) -> None:
         """Handle uncaught exceptions by logging and sending notifications."""
-        logger.opt(exception=(exc_type, exc_value, exc_traceback)).error(
-            f"Uncaught exception: {exc_type.__name__}: {_text(exc_value)}"
+        is_shown_already = self._log_crash(
+            f"Uncaught exception: {exc_type.__name__}: {_text(exc_value)}", (exc_type, exc_value, exc_traceback)
         )
 
         self.send_notification()
 
-        if not self._is_method_in_stdlib(original_excepthook):
+        if not is_shown_already or not self._is_method_in_stdlib(original_excepthook):
             original_excepthook(exc_type, exc_value, exc_traceback)
 
     def _handle_uncaught_threading_exception(
@@ -610,16 +637,22 @@ class Appriser:
         original_excepthook: Callable[[threading.ExceptHookArgs], object],
     ) -> None:
         """Handle uncaught exceptions by logging and sending notifications."""
+        is_of_python = self._is_method_in_stdlib(original_excepthook)
         # threading.excepthook silently ignores SystemExit: ending a thread with sys.exit() is not an error.
         if args.exc_type is not SystemExit:
-            logger.opt(exception=(args.exc_type, args.exc_value, args.exc_traceback)).error(
+            is_shown_already = self._log_crash(
                 f"Uncaught exception in thread {args.thread.name if args.thread else get_ident()}:"
-                f" {args.exc_type.__name__}: {_text(args.exc_value)}"
+                f" {args.exc_type.__name__}: {_text(args.exc_value)}",
+                (args.exc_type, args.exc_value, args.exc_traceback),
             )
+
+            # First: the program can end once the alert is out, and Python can abort if a thread still prints then.
+            if is_of_python and not is_shown_already:
+                original_excepthook(args)
 
             self.send_notification()
 
-        if not self._is_method_in_stdlib(original_excepthook):
+        if not is_of_python:
             original_excepthook(args)
 
     @property
@@ -762,8 +795,21 @@ class Appriser:
         sys.excepthook = self._original_excepthook or sys.__excepthook__
         threading.excepthook = self._original_threading_excepthook or threading.__excepthook__
 
+    @staticmethod
+    def _log_missed_crash() -> None:
+        """Log what ended the script when something else has taken over ``sys.excepthook``, as rich and Typer do.
+
+        They have shown it already, and may have left out the values of variables on purpose.
+        """
+        crash = getattr(sys, "last_value", None)  # Python sets this before it calls any hook
+        if crash is None or isinstance(crash, KeyboardInterrupt) or crash is Appriser._logged_crash:
+            return
+        if _has_ended_script(crash):
+            without_console().opt(exception=crash).error(f"Uncaught exception: {type(crash).__name__}: {_text(crash)}")
+
     def _flush_at_exit(self) -> None:
         """Send what is left, after the alert that the flush thread may be sending: the exit would cut that off."""
+        self._log_missed_crash()
         if self._flushing.acquire(timeout=_EXIT_TIMEOUT):
             self._flushing.release()
         self.send_notification()
@@ -786,7 +832,12 @@ class Appriser:
 
     def accumulate_log(self, message: loguru.Message) -> None:
         """Accumulate logs that meet or exceed the notification level, unless this script is ignored."""
-        if message.record["level"].no < self.notification_level or _is_about_a_delivery(message.record):
+        level, crash = message.record["level"].no, getattr(sys, "last_value", None)
+        # Only if this alerts somebody, or is an error at least, as our own message about a crash is.
+        if crash is not None and level >= min(self.notification_level, logging.ERROR):
+            if _tells_about(message.record, crash):
+                Appriser._logged_crash = crash
+        if level < self.notification_level or _is_about_a_delivery(message.record):
             return
         # A worker process gets to know the script after it has imported this module, and Python forgets the script
         # as soon as it has ended.
