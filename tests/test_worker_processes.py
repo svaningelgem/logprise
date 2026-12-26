@@ -8,10 +8,10 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from conftest import make_appriser
+from conftest import NoOpNotifier, make_appriser
 from pytest_mock import MockerFixture
 
-from logprise import logger
+from logprise import Appriser, logger
 
 
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
@@ -49,7 +49,9 @@ def received(tmp_path: Path, code: str) -> list[str]:
     """The errors in the alerts of a program, and of every process it starts."""
     script = tmp_path / "job.py"
     script.write_text(SCRIPT + textwrap.dedent(code))
-    result = subprocess.run([sys.executable, script], capture_output=True, text=True, check=True, timeout=60)
+    result = subprocess.run(
+        [sys.executable, script], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=60
+    )
     return sorted(result.stdout.splitlines())
 
 
@@ -139,6 +141,47 @@ def test_a_forked_process_does_not_send_what_its_parent_has_waiting(tmp_path: Pa
         """
 
     assert received(tmp_path, code) == ["first", "second"]
+
+
+@needs_fork
+@pytest.mark.parametrize("end", ["sys.exit()", "os._exit(0)"], ids=["normal end", "without the flush at exit"])
+def test_a_forked_process_leaves_the_errors_of_its_parent_alone(tmp_path: Path, end: str) -> None:
+    """A web server can fork its workers after it has loaded the program, and some of them run for weeks."""
+    code = f"""
+        appriser.first_error_delay = appriser.flush_interval = 0.5
+        logger.error("in the parent")
+        if not os.fork():
+            time.sleep(1.2)
+            logger.error("in the fork")
+            time.sleep(1)
+            {end}
+        os.wait()
+        """
+
+    assert received(tmp_path, code) == ["in the fork", "in the parent"]
+
+
+def test_a_process_that_logs_for_its_parent_sends_that(apprise_noop: tuple[Appriser, NoOpNotifier]) -> None:
+    """In loguru's documentation, one process gets the records of all others and logs them as they are."""
+    appriser, noop = apprise_noop
+
+    logger.patch(lambda record: setattr(record["process"], "id", os.getppid())).error("in the parent")
+    appriser.send_notification()
+
+    assert "in the parent" in noop.calls[0]["body"]
+
+
+@needs_fork
+def test_a_program_that_goes_to_the_background_takes_its_errors_along(tmp_path: Path) -> None:
+    """The process that logged them ends without the flush at exit, and leaves the rest to the other one."""
+    code = """
+        logger.error("before it went")
+        if os.fork():
+            os._exit(0)
+        time.sleep(0.5)
+        """
+
+    assert received(tmp_path, code) == ["before it went"]
 
 
 def test_a_forked_process_does_not_wait_for_an_alert_that_its_parent_is_sending() -> None:
@@ -233,3 +276,33 @@ def test_a_worker_keeps_what_was_logged_while_it_was_starting(mocker: MockerFixt
     mocker.patch("os.getpid", autospec=True, return_value=0)
     appriser._drop_inherited_logs()
     assert not appriser.buffer
+
+
+def test_the_first_alert_imports_nothing(tmp_path: Path) -> None:
+    """A process that is forked at that moment would wait forever: the thread that imports is not there to finish it."""
+    code = """
+        import http.server
+        import threading
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):  # imports something as well
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        appriser.apprise_obj.clear()
+        appriser.add(f"json://127.0.0.1:{server.server_port}")
+        assert appriser._services
+        before = set(sys.modules)
+        logger.error("boom")
+        appriser.send_notification()
+        assert not appriser.buffer
+        print(*(set(sys.modules) - before))
+        """
+
+    assert received(tmp_path, code) == [""]

@@ -1,10 +1,12 @@
 """What an alert says about an error."""
 
+import gc
 import logging
 import os
 import re
 import subprocess
 import sys
+import weakref
 
 import pytest
 from conftest import NoOpNotifier, make_appriser
@@ -55,6 +57,31 @@ def test_text_that_is_not_valid_does_not_block_the_alerts_after_it():
 
     assert "half an emoji: \\ud83d, a whole one: \U0001f600, a line\nand another" in service.calls[0]["body"]
     assert not appriser.buffer
+
+
+def test_an_error_that_waits_does_not_keep_the_data_of_the_program_in_memory(apprise_noop, caplog):
+    """A traceback holds on to every variable, and an alert can wait for an hour, or longer when a service is down."""
+    appriser, noop = apprise_noop
+    caplog.set_level(logging.CRITICAL + 1)  # pytest does keep it
+
+    class Data:
+        pass
+
+    def process(data):
+        raise ValueError("invalid")
+
+    data = Data()
+    still_there = weakref.ref(data)
+    try:
+        process(data)
+    except ValueError:
+        logger.exception("Processing failed")
+    del data
+    gc.collect()
+
+    assert still_there() is None
+    appriser.send_notification()
+    assert "process(data)" in noop.calls[0]["body"]
 
 
 def test_an_alert_does_not_look_like_the_console(tmp_path):

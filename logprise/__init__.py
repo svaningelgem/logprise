@@ -11,6 +11,7 @@ import logging
 import math
 import multiprocessing.process
 import multiprocessing.util
+import netrc  # noqa: F401  # else requests does it for the first alert, and a process forked right then waits for it forever
 import os
 import re
 import sys
@@ -184,6 +185,18 @@ def _sender(record: dict[str, Any]) -> int:
     return cast("int", record["sent_by"] if "sent_by" in record else record["process"].id)
 
 
+def _own_record(message: loguru.Message) -> loguru.Record | None:
+    """The record of what this process has to send: not of what a fork inherited, nor of text that a program added."""
+    record = getattr(message, "record", None)
+    return record if record and _sender(record) == os.getpid() else None
+
+
+def _is_sent_by_parent(message: loguru.Message) -> bool:
+    """Whether a forked process inherited this, and its parent still runs: that has it waiting as well."""
+    record = getattr(message, "record", None)
+    return record is not None and _sender(record) == os.getppid()
+
+
 def _has_ended_script(error: BaseException) -> bool:
     """Whether this came all the way up through the main script. Test runners and debuggers leave others behind."""
     frames = (frame for frame, _ in traceback.walk_tb(error.__traceback__))
@@ -331,6 +344,7 @@ class Appriser:
         self._flush_thread: threading.Thread | None = None
         self._stop_event: threading.Event = threading.Event()
         self._flushing: threading.Lock = threading.Lock()  # held while the flush thread sends an alert
+        self._last_flush: float = 0  # or the start of the flush thread
         self._loading: threading.RLock = threading.RLock()  # held while apprise reads its config files
 
         # Internal variables
@@ -714,46 +728,59 @@ class Appriser:
         """Have the flush thread use the new times."""
         if self._installed:
             self.stop_periodic_flush()
-            self._start_periodic_flush()
+            self._start_periodic_flush(self._last_flush)
 
-    def _deadline(self, record: loguru.Record, started: float) -> float:
-        """When a message goes out at the latest, if the flush thread started at ``started``."""
-        if record["process"].id != os.getpid():
-            return started + self._flush_interval  # inherited in a fork: the parent sends it, unless it has ended
-        logged = min(record["time"].timestamp(), time.time())  # the clock may have been set back
+    def _has_error(self) -> bool:
+        """Whether an error is waiting that can go out early."""
+        records = filter(None, map(_own_record, self.buffer))
         # Without a service, an early flush would only throw the error away: one may still be added.
-        if record["level"].no >= logging.ERROR and self._listed_services:
-            return logged + min(self._first_error_delay, self._flush_interval)
-        return logged + self._flush_interval
+        return any(record["level"].no >= logging.ERROR for record in records) and bool(self._listed_services)
 
-    def _periodic_flush(self, stop_event: threading.Event | None = None) -> None:
+    def _deadline(self) -> float:
+        """When the waiting messages go out at the latest."""
+        self._last_flush = min(self._last_flush, time.time())  # the clock may have been set back
+        has_error, deadline = self._has_error(), math.inf
+        for message in self.buffer:
+            since, delay = self._last_flush, self._flush_interval
+            if record := _own_record(message):
+                logged = min(record["time"].timestamp(), time.time())  # the clock may have been set back
+                if has_error and record["level"].no >= logging.ERROR:
+                    since, delay = logged, min(self._first_error_delay, self._flush_interval)
+                else:
+                    since = max(logged, since)
+            deadline = min(deadline, since + delay)
+        return deadline
+
+    def _periodic_flush(self, stop_event: threading.Event | None = None, last_flush: float = 0) -> None:
         """Flush the log buffer until ``stop_event`` (this thread's own) is set.
 
-        The first error goes out after ``first_error_delay``. After an alert, the next one waits for ``flush_interval``.
+        The first error goes out after ``first_error_delay``. After an alert about an error, the next one waits for
+        ``flush_interval``, as all other messages do.
         """
         stop_event = stop_event or self._stop_event
-        started = time.time()
+        self._last_flush = last_flush or time.time()
         # An error does not wake this thread, so it looks often enough to be in time for one.
         look_again = min(self._first_error_delay, self._flush_interval)
         while True:
-            deadline = min((self._deadline(message.record, started) for message in self.buffer), default=math.inf)
-            time_left = deadline - time.time()
+            time_left = self._deadline() - time.time()
             if stop_event.wait(min(time_left, look_again)):
                 break
             if self.buffer and time_left <= look_again:
+                has_error = self._has_error()
                 with self._flushing:
                     self.send_notification()
-                if stop_event.wait(self._flush_interval):
+                self._last_flush = time.time()
+                if has_error and stop_event.wait(self._flush_interval):
                     break
 
-    def _start_periodic_flush(self) -> None:
-        """Start the periodic flush thread."""
+    def _start_periodic_flush(self, last_flush: float = 0) -> None:
+        """Start the periodic flush thread. One that replaces another needs the time of the last flush."""
         # Every thread gets its own stop event. Reusing one and clearing it here revived a previous
         # thread that had been told to stop but was still inside a slow send when the join timed out,
         # leaving two threads flushing the same buffer.
         self._stop_event = threading.Event()
         self._flush_thread = threading.Thread(
-            target=self._periodic_flush, args=(self._stop_event,), daemon=True, name="logprise-flush"
+            target=self._periodic_flush, args=(self._stop_event, last_flush), daemon=True, name="logprise-flush"
         )
         self._flush_thread.start()
 
@@ -873,6 +900,8 @@ class Appriser:
         self._main_file = _main_file() or self._main_file
         script = Path(os.path.normpath(self._main_file or (sys.argv or [""])[0]))
         if not any(script.is_relative_to(ignored) for ignored in self._ignored_scripts):
+            # The text has the traceback already. Until this goes out, the exception would keep every variable alive.
+            message.record = {**message.record, "exception": None, "sent_by": os.getpid()}  # type: ignore[typeddict-unknown-key]
             self.buffer.append(message)
 
     def send_notification(
@@ -907,6 +936,9 @@ class Appriser:
         # thread runs concurrently with the host, and a target's own error logging is intercepted
         # straight back here) then land in the fresh buffer instead of being wiped after the send.
         batch, self.buffer = self.buffer, []
+        batch = [message for message in batch if not _is_sent_by_parent(message)]
+        if not batch:
+            return
 
         if not self._listed_services:
             # No services configured: skip notifying so apprise doesn't log
