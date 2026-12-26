@@ -78,7 +78,7 @@ See [Apprise's service list](https://github.com/caronc/apprise/wiki) for all opt
 
 Some services limit the length of a message: Discord to 2,000 characters, Telegram to 4,096. An alert that is refused for its length is sent again in a few parts, and a huge one loses its middle. To decide that yourself, add `?overflow=split` or `?overflow=truncate` to the URL of the service.
 
-Apprise's own config files keep working too: `~/.apprise` and its other [standard locations](https://github.com/caronc/apprise/blob/master/apprise/cli.py). Their services are used on top of those in your logprise config.
+Apprise's own config files keep working too: `~/.apprise` and its other [standard locations](https://github.com/caronc/apprise/blob/master/apprise/cli.py). Their services are used on top of those in your logprise config. A service of your own, made with apprise's `@notify`, works once your program has imported it: logprise does not look in the plugin folders of apprise's command line.
 
 You can also add services programmatically:
 
@@ -134,11 +134,15 @@ import sys
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 ```
 
-Logprise doesn't do this for you, because Python only gets to run that function between its own steps: a program that hangs inside a C library, such as a database driver, would then no longer stop.
+Logprise doesn't do this for you, because Python only gets to run that function between its own steps: a program that hangs inside a C library, such as a database driver, would then no longer stop. For the same reason, a `multiprocessing.Pool` can hang when its workers inherit that function. Give them the normal signal back:
+
+```python
+Pool(initializer=signal.signal, initargs=(signal.SIGTERM, signal.SIG_DFL))
+```
 
 ### Configuration File
 
-Besides your services, `~/.logprise.conf` can list one-off scripts to ignore. Use `/etc/logprise.conf` to set either for every user of the machine:
+Besides your services, `~/.logprise.conf` can list one-off scripts to ignore. On Linux and macOS, use `/etc/logprise.conf` to set either for every user of the machine:
 
 ```ini
 [apprise]
@@ -215,8 +219,9 @@ logger.error("Error from loguru")
 
 1. **Automatic interception:** Logprise intercepts both loguru and standard library `logging`, redirecting all logs through a unified interface. Logprise never changes the root logger's level. Set it before the import, or afterwards with `logging.getLogger().setLevel(...)`; a plain `logging.basicConfig(level=...)` after the import is a no-op because the root logger already has a handler. Console handlers are replaced by loguru's own output; file and other handlers are left in place and keep receiving records
 2. **Smart batching:** The first error waits a minute for others to join it. After that, messages accumulate until flush interval or program exit
-3. **Exception capture:** Uncaught exceptions are logged and trigger immediate notification. A notification has the traceback without the values of your variables, since those may be passwords; the console does show them
+3. **Exception capture:** Uncaught exceptions are logged and trigger immediate notification, also when Typer or rich shows them. A notification has the traceback without the values of your variables, since those may be passwords; the console does show them
 4. **Multiple services:** Send to multiple notification services simultaneously. An alert is done once one of them has taken it. If none has, it is sent again at the next flush
+5. **Worker processes:** Every process that you start with `multiprocessing` sends its own errors, and the exception that ends it. A `Pool` passes the exceptions of its tasks on to your program instead, and stops its workers as soon as you leave it. Those that are done first send the errors they still have, but a task that is running then is cut off, and so is every worker on Windows. Call `close()` and `join()` on the pool to wait for them
 
 This means third-party libraries using standard `logging` will also trigger notifications when they log errors.
 
@@ -260,9 +265,9 @@ def test_payment_failure_is_logged(caplog):
     assert caplog.records[0].levelno == logging.ERROR
 ```
 
-This works for logs from `logprise.logger`, from the standard `logging` module, and from third-party libraries - anything logprise intercepts. The `caplog.at_level()` context manager and level filtering behave exactly as they do with standard logging.
+This works for logs from `logprise.logger`, from the standard `logging` module, and from third-party libraries - anything logprise intercepts. The `caplog.at_level()` context manager and level filtering behave exactly as they do with standard logging. When pytest runs tests that are written with `unittest`, their `assertLogs()` sees all of it as well, unless you give it the name of a logger: Loguru messages don't belong to one.
 
-While tests run, the services you configured are set aside, so a test run never sends them an alert. Services that a test adds itself do work.
+While pytest runs, the services in your config files are set aside, so your tests don't alert them. That includes worker processes that a test starts with `multiprocessing`. Services that are added in code do work: by a test, by a `conftest.py`, or by your program when they import it. A separate program that a test starts, for example with `subprocess`, uses the config files as usual.
 
 ## Contributing
 

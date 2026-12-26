@@ -126,3 +126,25 @@ def test_a_service_that_cannot_be_loaded_is_reported_to_the_others(tmp_path: Pat
 
     assert len(healthy.calls) == 2
     assert "slak://" in healthy.calls[1]["body"]
+
+
+@pytest.mark.parametrize("level", ["DEBUG", "WARNING"])
+def test_what_other_libraries_say_about_a_delivery_causes_no_alerts(
+    apprise_noop: tuple[Appriser, NoOpNotifier], caplog: pytest.LogCaptureFixture, level: str
+) -> None:
+    """Such as the one that connects to the service."""
+    appriser, healthy = apprise_noop
+    caplog.set_level(logging.DEBUG)
+    appriser.notification_level = "DEBUG"
+
+    class Talkative(NoOpNotifier):
+        def send(self, body: str, title: str = "", **kwargs: Any) -> bool:
+            logging.getLogger("urllib3.connectionpool").log(logging.getLevelName(level), "POST / HTTP/1.1")
+            return True
+
+    appriser.add(Talkative())
+    logger.info("backup completed")
+
+    flush(appriser, times=3)
+
+    assert len(healthy.calls) == 1

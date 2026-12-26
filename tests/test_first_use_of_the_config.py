@@ -54,6 +54,7 @@ def test_a_thread_waits_until_another_one_has_read_the_config(mocker: MockerFixt
 
 SCRIPT = """\
 import multiprocessing
+import os
 import sys
 import threading
 import time
@@ -80,9 +81,8 @@ import logprise
 
 @notify(on="printer")
 def printer(body, *args, **kwargs):
-    # one write: both processes share this output
-    sys.stdout.write("".join(f"{line.split(' - ')[-1]}\\n" for line in body.splitlines() if "| ERROR" in line))
-    sys.stdout.flush()
+    # Not print: a process that is forked while another thread is busy with that can never print itself.
+    os.write(1, "".join(f"{line.split(' - ')[-1]}\\n" for line in body.splitlines() if "| ERROR" in line).encode())
 
 
 def crash(where):
